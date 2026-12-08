@@ -156,17 +156,48 @@ static int lsm6dsv16x_accel_set_fs_raw(const struct device *dev, uint8_t fs)
 	return 0;
 }
 
-int lsm6dsv16x_accel_set_odr_raw(const struct device *dev, uint8_t odr)
+static int lsm6dsv16x_apply_xl_hw_odr(const struct device *dev)
 {
 	const struct lsm6dsv16x_config *cfg = dev->config;
 	stmdev_ctx_t *ctx = (stmdev_ctx_t *)&cfg->ctx;
 	struct lsm6dsv16x_data *data = dev->data;
+	uint8_t eff_odr = data->accel_freq;
 
-	if (lsm6dsv16x_xl_data_rate_set(ctx, odr) < 0) {
+#if defined(CONFIG_LSM6DSV16X_ENABLE_TEMP)
+	if (data->temp_freq > 0) {
+		uint8_t xl_mode = (eff_odr >> 4) & 0xf;
+		uint8_t xl_idx = eff_odr & 0xf;
+		uint8_t temp_idx = data->temp_freq & 0xf;
+
+		if (xl_mode < ARRAY_SIZE(lsm6dsv16x_odr_map) &&
+		    xl_idx < ARRAY_SIZE(lsm6dsv16x_odr_map[0]) &&
+		    temp_idx < ARRAY_SIZE(lsm6dsv16x_odr_map[0])) {
+			if (xl_idx == 0) {
+				eff_odr = temp_idx;
+			} else if (lsm6dsv16x_odr_map[xl_mode][temp_idx] >
+				   lsm6dsv16x_odr_map[xl_mode][xl_idx]) {
+				eff_odr = (xl_mode << 4) | temp_idx;
+			}
+		}
+	}
+#endif
+	if (lsm6dsv16x_xl_data_rate_set(ctx, eff_odr) < 0) {
 		return -EIO;
 	}
 
+	return 0;
+}
+
+int lsm6dsv16x_accel_set_odr_raw(const struct device *dev, uint8_t odr)
+{
+	struct lsm6dsv16x_data *data = dev->data;
+	const uint8_t prev_odr = data->accel_freq;
+
 	data->accel_freq = odr;
+	if (lsm6dsv16x_apply_xl_hw_odr(dev) < 0) {
+		data->accel_freq = prev_odr;
+		return -EIO;
+	}
 
 	return 0;
 }
@@ -600,7 +631,7 @@ static int lsm6dsv16x_gyro_odr_set(const struct device *dev, uint16_t freq)
 {
 	int odr;
 
-	if (freq < 8) {
+	if (freq != 0 && freq < 8) {
 		return -EIO;
 	}
 
@@ -677,6 +708,43 @@ static int lsm6dsv16x_gyro_config(const struct device *dev,
 	return 0;
 }
 
+#if defined(CONFIG_LSM6DSV16X_ENABLE_TEMP)
+static int lsm6dsv16x_temp_config(const struct device *dev,
+				  enum sensor_attribute attr,
+				  const struct sensor_value *val)
+{
+	struct lsm6dsv16x_data *data = dev->data;
+	const uint8_t prev_odr = data->temp_freq;
+	int odr;
+
+	if (attr != SENSOR_ATTR_SAMPLING_FREQUENCY) {
+		return -ENOTSUP;
+	}
+
+	if (val->val1 < 0 || val->val2 < 0 || val->val1 > UINT16_MAX) {
+		return -EINVAL;
+	}
+
+	uint16_t freq = (val->val1 == 0 && val->val2 > 0) ? 1U : (uint16_t)val->val1;
+
+	odr = lsm6dsv16x_freq_to_odr_val(dev, freq);
+	if (odr < 0) {
+		return odr;
+	}
+	if (odr > LSM6DSV16X_ODR_AT_60Hz) {
+		odr = LSM6DSV16X_ODR_AT_60Hz;
+	}
+
+	data->temp_freq = odr;
+	if (lsm6dsv16x_apply_xl_hw_odr(dev) < 0) {
+		data->temp_freq = prev_odr;
+		return -EIO;
+	}
+
+	return 0;
+}
+#endif /* CONFIG_LSM6DSV16X_ENABLE_TEMP */
+
 static int lsm6dsv16x_attr_set(const struct device *dev,
 			    enum sensor_channel chan,
 			    enum sensor_attribute attr,
@@ -691,6 +759,10 @@ static int lsm6dsv16x_attr_set(const struct device *dev,
 		return lsm6dsv16x_accel_config(dev, chan, attr, val);
 	case SENSOR_CHAN_GYRO_XYZ:
 		return lsm6dsv16x_gyro_config(dev, chan, attr, val);
+#if defined(CONFIG_LSM6DSV16X_ENABLE_TEMP)
+	case SENSOR_CHAN_DIE_TEMP:
+		return lsm6dsv16x_temp_config(dev, attr, val);
+#endif /* CONFIG_LSM6DSV16X_ENABLE_TEMP */
 #if defined(CONFIG_LSM6DSV16X_SENSORHUB)
 	case SENSOR_CHAN_MAGN_XYZ:
 	case SENSOR_CHAN_PRESS:
@@ -804,10 +876,15 @@ static int lsm6dsv16x_accel_get_config(const struct device *dev,
 			return -EINVAL;
 		}
 
-		mode = (odr >> 4) & 0xf;
+		uint8_t idx = data->accel_freq & 0xf;
 
-		val->val1 = lsm6dsv16x_odr_map[mode][data->accel_freq & 0x0f];
-		val->val2 = 0;
+		mode = (odr >> 4) & 0xf;
+		if (mode < 0 || (size_t)mode >= ARRAY_SIZE(lsm6dsv16x_odr_map) ||
+		    idx >= ARRAY_SIZE(lsm6dsv16x_odr_map[0])) {
+			return -EINVAL;
+		}
+
+		sensor_value_from_float(val, lsm6dsv16x_odr_map[mode][idx]);
 		break;
 	}
 	case SENSOR_ATTR_SLOPE_TH:
@@ -882,10 +959,15 @@ static int lsm6dsv16x_gyro_get_config(const struct device *dev,
 			return -EINVAL;
 		}
 
-		mode = (odr >> 4) & 0xf;
+		uint8_t idx = data->gyro_freq & 0xf;
 
-		val->val1 = lsm6dsv16x_odr_map[mode][data->gyro_freq & 0x0f];
-		val->val2 = 0;
+		mode = (odr >> 4) & 0xf;
+		if (mode < 0 || (size_t)mode >= ARRAY_SIZE(lsm6dsv16x_odr_map) ||
+		    idx >= ARRAY_SIZE(lsm6dsv16x_odr_map[0])) {
+			return -EINVAL;
+		}
+
+		sensor_value_from_float(val, lsm6dsv16x_odr_map[mode][idx]);
 		break;
 	}
 	case SENSOR_ATTR_CONFIGURATION: {
@@ -920,6 +1002,35 @@ static int lsm6dsv16x_gyro_get_config(const struct device *dev,
 	return 0;
 }
 
+#if defined(CONFIG_LSM6DSV16X_ENABLE_TEMP)
+static int lsm6dsv16x_temp_get_config(const struct device *dev,
+				      enum sensor_attribute attr,
+				      struct sensor_value *val)
+{
+	const struct lsm6dsv16x_config *cfg = dev->config;
+	stmdev_ctx_t *ctx = (stmdev_ctx_t *)&cfg->ctx;
+	struct lsm6dsv16x_data *data = dev->data;
+	lsm6dsv16x_data_rate_t odr;
+	int8_t mode;
+
+	if (attr != SENSOR_ATTR_SAMPLING_FREQUENCY) {
+		return -ENOTSUP;
+	}
+	if (lsm6dsv16x_xl_data_rate_get(ctx, &odr) < 0) {
+		return -EINVAL;
+	}
+	uint8_t idx = data->temp_freq & 0xf;
+
+	mode = (odr >> 4) & 0xf;
+	if (mode < 0 || (size_t)mode >= ARRAY_SIZE(lsm6dsv16x_odr_map) ||
+	    idx >= ARRAY_SIZE(lsm6dsv16x_odr_map[0])) {
+		return -EINVAL;
+	}
+	sensor_value_from_float(val, lsm6dsv16x_odr_map[mode][idx]);
+	return 0;
+}
+#endif /* CONFIG_LSM6DSV16X_ENABLE_TEMP */
+
 static int lsm6dsv16x_attr_get(const struct device *dev, enum sensor_channel chan,
 			       enum sensor_attribute attr, struct sensor_value *val)
 {
@@ -928,6 +1039,10 @@ static int lsm6dsv16x_attr_get(const struct device *dev, enum sensor_channel cha
 		return lsm6dsv16x_accel_get_config(dev, chan, attr, val);
 	case SENSOR_CHAN_GYRO_XYZ:
 		return lsm6dsv16x_gyro_get_config(dev, chan, attr, val);
+#if defined(CONFIG_LSM6DSV16X_ENABLE_TEMP)
+	case SENSOR_CHAN_DIE_TEMP:
+		return lsm6dsv16x_temp_get_config(dev, attr, val);
+#endif /* CONFIG_LSM6DSV16X_ENABLE_TEMP */
 #ifdef CONFIG_LSM6DSV16X_STREAM
 	case SENSOR_CHAN_GBIAS_XYZ:
 		return lsm6dsv16x_gbias_get_config(dev, chan, attr, val);
@@ -1582,7 +1697,7 @@ static int lsm6dsv16x_pm_action(const struct device *dev, enum pm_device_action 
 
 	switch (action) {
 	case PM_DEVICE_ACTION_RESUME:
-		if (lsm6dsv16x_xl_data_rate_set(ctx, data->accel_freq) < 0) {
+		if (lsm6dsv16x_apply_xl_hw_odr(dev) < 0) {
 			LOG_ERR("failed to set accelerometer odr %d", (int)data->accel_freq);
 			ret = -EIO;
 		}

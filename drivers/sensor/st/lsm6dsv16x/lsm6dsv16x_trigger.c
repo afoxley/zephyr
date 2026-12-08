@@ -49,7 +49,7 @@ static int lsm6dsv16x_enable_xl_int(const struct device *dev, int enable)
 			return ret;
 		}
 
-		val.drdy_xl = 1;
+		val.drdy_xl = enable ? 1 : 0;
 
 		ret = lsm6dsv16x_pin_int1_route_set(ctx, &val);
 	} else {
@@ -61,7 +61,7 @@ static int lsm6dsv16x_enable_xl_int(const struct device *dev, int enable)
 			return ret;
 		}
 
-		val.drdy_xl = 1;
+		val.drdy_xl = enable ? 1 : 0;
 
 		ret = lsm6dsv16x_pin_int2_route_set(ctx, &val);
 	}
@@ -95,7 +95,7 @@ static int lsm6dsv16x_enable_g_int(const struct device *dev, int enable)
 			return ret;
 		}
 
-		val.drdy_g = 1;
+		val.drdy_g = enable ? 1 : 0;
 
 		ret = lsm6dsv16x_pin_int1_route_set(ctx, &val);
 	} else {
@@ -107,7 +107,7 @@ static int lsm6dsv16x_enable_g_int(const struct device *dev, int enable)
 			return ret;
 		}
 
-		val.drdy_g = 1;
+		val.drdy_g = enable ? 1 : 0;
 
 		ret = lsm6dsv16x_pin_int2_route_set(ctx, &val);
 	}
@@ -201,6 +201,8 @@ int lsm6dsv16x_trigger_set(const struct device *dev,
 			} else {
 				lsm6dsv16x_enable_g_int(dev, LSM6DSV16X_DIS_BIT);
 			}
+		} else {
+			return -ENOTSUP;
 		}
 		break;
 	case SENSOR_TRIG_DELTA:

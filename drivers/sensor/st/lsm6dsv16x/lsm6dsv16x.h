@@ -143,6 +143,7 @@ struct lsm6dsv16x_data {
 	uint32_t gyro_gain;
 #if defined(CONFIG_LSM6DSV16X_ENABLE_TEMP)
 	int16_t temp_sample;
+	uint8_t temp_freq;
 #endif
 #if defined(CONFIG_LSM6DSV16X_SENSORHUB)
 	uint8_t ext_data[LSM6DSV16X_SHUB_MAX_NUM_TARGETS][6];
