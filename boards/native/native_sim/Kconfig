@@ -35,6 +35,16 @@ config NATIVE_SIM_REBOOT
 	help
 	  Enables the reboot implementation for the native sim executable.
 
+config NATIVE_SIM_SCHED_PERTURB
+	bool "Seeded schedule interleaving perturbation"
+	depends on BOARD_NATIVE_SIM
+	default y if TSAN
+	help
+	  Enables opt-in, seed-driven schedule interleaving perturbation on
+	  native_sim via --sched_perturb_seed=<N|random> or
+	  ZEPHYR_SCHED_PERTURB_SEED. Inactive unless a non-zero seed is
+	  provided at runtime.
+
 source "boards/native/common/sdl/Kconfig"
 source "boards/native/common/extra_args/Kconfig"
 

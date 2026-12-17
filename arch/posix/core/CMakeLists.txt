@@ -18,3 +18,4 @@ zephyr_library_sources(
 )
 
 zephyr_library_compile_options_ifdef(CONFIG_TSAN -fno-sanitize=thread -DZ_TSAN_KERNEL_INTERNAL=1)
+zephyr_library_compile_options_ifdef(CONFIG_NATIVE_SIM_SCHED_PERTURB -fno-sanitize-coverage=trace-pc)

@@ -19,6 +19,8 @@
 #include "kswap.h"
 #include <zephyr/pm/pm.h>
 
+bool posix_in_swap;
+
 int arch_swap(unsigned int key)
 {
 	/*
@@ -30,6 +32,7 @@ int arch_swap(unsigned int key)
 	 * and so forth.  But we do not need to do so because we use posix
 	 * threads => those are all nicely kept by the native OS kernel
 	 */
+	posix_in_swap = true;
 #if CONFIG_INSTRUMENT_THREAD_SWITCHING
 	z_thread_mark_switched_out();
 #endif
@@ -53,6 +56,7 @@ int arch_swap(unsigned int key)
 #if CONFIG_INSTRUMENT_THREAD_SWITCHING
 	z_thread_mark_switched_in();
 #endif
+	posix_in_swap = false;
 
 	/*
 	 * Here a "real" arch would load all processor registers for the thread

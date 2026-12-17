@@ -20,7 +20,9 @@ if(CONFIG_TSAN AND CONFIG_TSAN_DEFAULT_BT_SUPPRESSIONS)
   target_sources(native_simulator INTERFACE tsan_suppressions.c)
 endif()
 
+zephyr_library_sources_ifdef(CONFIG_NATIVE_SIM_SCHED_PERTURB sched_perturb.c)
 zephyr_library_compile_options_ifdef(CONFIG_TSAN -fno-sanitize=thread -DZ_TSAN_KERNEL_INTERNAL=1)
+zephyr_library_compile_options_ifdef(CONFIG_NATIVE_SIM_SCHED_PERTURB -fno-sanitize-coverage=trace-pc)
 
 zephyr_include_directories(
   ${NSI_DIR}/common/src/include

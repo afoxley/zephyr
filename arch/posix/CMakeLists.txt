@@ -194,5 +194,9 @@ if(CONFIG_TSAN)
   )
 endif()
 
+if(CONFIG_NATIVE_SIM_SCHED_PERTURB)
+  zephyr_compile_options(-fsanitize-coverage=trace-pc)
+endif()
+
 include(natsim_optional.cmake)
 add_subdirectory(core)

@@ -193,11 +193,16 @@ else()
 
   target_link_libraries(kernel zephyr_interface)
 
-  if(CONFIG_TSAN)
+  if(CONFIG_TSAN OR CONFIG_NATIVE_SIM_SCHED_PERTURB)
     # Link an INTERFACE library after zephyr_interface so -fno-sanitize=* flags
     # appear later on the compiler command line than zephyr_interface's -fsanitize=*.
     add_library(kernel_tsan_opts INTERFACE)
-    target_compile_options(kernel_tsan_opts INTERFACE -fno-sanitize=thread -DZ_TSAN_KERNEL_INTERNAL=1)
+    if(CONFIG_TSAN)
+      target_compile_options(kernel_tsan_opts INTERFACE -fno-sanitize=thread -DZ_TSAN_KERNEL_INTERNAL=1)
+    endif()
+    if(CONFIG_NATIVE_SIM_SCHED_PERTURB)
+      target_compile_options(kernel_tsan_opts INTERFACE -fno-sanitize-coverage=trace-pc)
+    endif()
     target_link_libraries(kernel kernel_tsan_opts)
   endif()
 

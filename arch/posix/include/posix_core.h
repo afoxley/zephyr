@@ -61,6 +61,13 @@ int posix_arch_get_unique_thread_id(int thread_idx);
 int posix_arch_thread_name_set(int thread_idx, const char *str);
 void posix_arch_get_thread_stack(int thread_idx, void **stack_addr, unsigned long *stack_size);
 
+/* True on pthreads that execute Zephyr threads (false on host helper threads). */
+extern __thread bool posix_is_zephyr_thread;
+/* True inside arch_swap() around z_thread_mark_switched_{out,in}() hooks (including
+ * when posix_irq_handler() calls arch_swap() with IRQs unlocked).
+ */
+extern bool posix_in_swap;
+
 #ifndef POSIX_ARCH_DEBUG_PRINTS
 #define POSIX_ARCH_DEBUG_PRINTS 0
 #endif
