@@ -18,6 +18,10 @@
 #include <zephyr/sw_isr_table.h>
 #include "soc.h"
 #include <zephyr/tracing/tracing.h>
+#include <zephyr/debug/tsan.h>
+#ifdef Z_TSAN_ACTIVE
+#include <ucontext.h>
+#endif
 #include "irq_handler.h"
 #include "board_soc.h"
 #include "nsi_cpu_if.h"
@@ -28,6 +32,40 @@ typedef int (*direct_irq_f_ptr)(void);
 static struct _isr_list irq_vector_table[N_IRQS] = { { 0 } };
 
 static int currently_running_irq = -1;
+
+#ifdef Z_TSAN_ACTIVE
+static void *isr_tsan_fibers[N_IRQS];
+static uint8_t isr_tsan_stacks[N_IRQS][65536] __aligned(16);
+static int *isr_tsan_may_swap[N_IRQS];
+
+/*
+ * Trampoline entered on a dedicated per-IRQ ucontext stack after switching to
+ * isr_tsan_fibers[irq_nbr]. TSan requires each independent fiber to execute on
+ * its own stack so shadow-stack frames do not alias the interrupted thread's
+ * stack; makecontext() calls this void entry point to invoke the registered
+ * handler and bridge the irq_enable -> ISR -> irq_disable happens-before edges.
+ */
+static void tsan_isr_trampoline(int irq_nbr)
+{
+	int *may_swap = isr_tsan_may_swap[irq_nbr];
+
+	z_tsan_acquire(&irq_vector_table[irq_nbr].func);
+
+	if (irq_vector_table[irq_nbr].flags & ISR_FLAG_DIRECT) {
+		*may_swap |= ((direct_irq_f_ptr)
+				irq_vector_table[irq_nbr].func)();
+	} else {
+#ifdef CONFIG_PM
+		posix_irq_check_idle_exit();
+#endif
+		((normal_irq_f_ptr)irq_vector_table[irq_nbr].func)
+				(irq_vector_table[irq_nbr].param);
+		*may_swap = 1;
+	}
+
+	z_tsan_release(&irq_vector_table[irq_nbr].param);
+}
+#endif
 
 static inline void vector_to_irq(int irq_nbr, int *may_swap)
 {
@@ -40,6 +78,26 @@ static inline void vector_to_irq(int irq_nbr, int *may_swap)
 					irq_nbr);
 		/* LCOV_EXCL_STOP */
 	} else {
+#ifdef Z_TSAN_ACTIVE
+		void *prev_fiber = __tsan_get_current_fiber();
+		void *isr_fiber = isr_tsan_fibers[irq_nbr];
+		ucontext_t caller_ctx;
+		ucontext_t isr_ctx;
+
+		if (isr_fiber == NULL) {
+			isr_fiber = __tsan_create_fiber(0);
+			isr_tsan_fibers[irq_nbr] = isr_fiber;
+		}
+		isr_tsan_may_swap[irq_nbr] = may_swap;
+		getcontext(&isr_ctx);
+		isr_ctx.uc_stack.ss_sp = isr_tsan_stacks[irq_nbr];
+		isr_ctx.uc_stack.ss_size = sizeof(isr_tsan_stacks[irq_nbr]);
+		isr_ctx.uc_link = &caller_ctx;
+		makecontext(&isr_ctx, (void (*)(void))tsan_isr_trampoline, 1, irq_nbr);
+		__tsan_switch_to_fiber(isr_fiber, z_tsan_switch_to_fiber_no_sync);
+		swapcontext(&caller_ctx, &isr_ctx);
+		__tsan_switch_to_fiber(prev_fiber, z_tsan_switch_to_fiber_no_sync);
+#else
 		if (irq_vector_table[irq_nbr].flags & ISR_FLAG_DIRECT) {
 			*may_swap |= ((direct_irq_f_ptr)
 					irq_vector_table[irq_nbr].func)();
@@ -51,6 +109,7 @@ static inline void vector_to_irq(int irq_nbr, int *may_swap)
 					(irq_vector_table[irq_nbr].param);
 			*may_swap = 1;
 		}
+#endif
 	}
 
 	sys_trace_isr_exit();
@@ -200,12 +259,18 @@ void posix_irq_full_unlock(void)
 
 void posix_irq_enable(unsigned int irq)
 {
+	if (irq < N_IRQS) {
+		z_tsan_release(&irq_vector_table[irq].func);
+	}
 	hw_irq_ctrl_enable_irq(irq);
 }
 
 void posix_irq_disable(unsigned int irq)
 {
 	hw_irq_ctrl_disable_irq(irq);
+	if (irq < N_IRQS) {
+		z_tsan_acquire(&irq_vector_table[irq].param);
+	}
 }
 
 int posix_irq_is_enabled(unsigned int irq)
@@ -304,7 +369,9 @@ static const void *off_parameter;
 static void offload_sw_irq_handler(const void *a)
 {
 	ARG_UNUSED(a);
+	z_tsan_acquire(&off_routine);
 	off_routine(off_parameter);
+	z_tsan_release(&off_routine);
 }
 
 /**
@@ -316,9 +383,11 @@ void posix_irq_offload(void (*routine)(const void *), const void *parameter)
 {
 	off_routine = routine;
 	off_parameter = parameter;
+	z_tsan_release(&off_routine);
 	posix_isr_declare(OFFLOAD_SW_IRQ, 0, offload_sw_irq_handler, NULL);
 	posix_irq_enable(OFFLOAD_SW_IRQ);
 	posix_sw_set_pending_IRQ(OFFLOAD_SW_IRQ);
 	posix_irq_disable(OFFLOAD_SW_IRQ);
+	z_tsan_acquire(&off_routine);
 }
 #endif /* CONFIG_IRQ_OFFLOAD */

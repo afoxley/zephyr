@@ -33,6 +33,7 @@ void k_sched_lock(void)
 		__ASSERT(_current->base.sched_locked != 1U, "");
 
 		--_current->base.sched_locked;
+		z_tsan_coop_sync_update(_current);
 
 		compiler_barrier();
 	}
@@ -47,6 +48,7 @@ void k_sched_unlock(void)
 	__ASSERT(_current->base.sched_locked != 0U, "");
 	__ASSERT(!arch_is_in_isr(), "");
 	++_current->base.sched_locked;
+	z_tsan_coop_sync_update(_current);
 	z_sched_lock_reschedule(key);
 }
 

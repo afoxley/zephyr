@@ -11,6 +11,7 @@
 #include <wait_q.h>
 #include <zephyr/internal/syscall_handler.h>
 #include <zephyr/init.h>
+#include <zephyr/debug/tsan.h>
 
 #ifdef CONFIG_OBJ_CORE_CONDVAR
 K_OBJ_TYPE_DEFINE(obj_type_condvar, k_condvar, K_OBJ_TYPE_CONDVAR_ID, NULL);
@@ -46,6 +47,7 @@ int z_impl_k_condvar_signal(struct k_condvar *condvar)
 	k_spinlock_key_t key = k_spin_lock(&condvar_lock);
 
 	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_condvar, signal, condvar);
+	z_tsan_release(condvar);
 
 	if (z_sched_wake(&condvar->wait_q, 0, NULL)) {
 		SYS_PORT_TRACING_OBJ_FUNC_BLOCKING(k_condvar, signal, condvar, K_FOREVER);
@@ -76,6 +78,7 @@ int z_impl_k_condvar_broadcast(struct k_condvar *condvar)
 	key = k_spin_lock(&condvar_lock);
 
 	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_condvar, broadcast, condvar);
+	z_tsan_release(condvar);
 
 	/* wake up any threads that are waiting to write */
 	while (z_sched_wake(&condvar->wait_q, 0, NULL)) {
@@ -124,6 +127,9 @@ int z_impl_k_condvar_wait(struct k_condvar *condvar, struct k_mutex *mutex,
 	(void)k_mutex_unlock(mutex);
 
 	ret = z_pend_curr(&condvar_lock, key, &condvar->wait_q, timeout);
+	if (ret == 0) {
+		z_tsan_acquire(condvar);
+	}
 
 	/* Always re-acquire the mutex before returning, even on timeout.
 	 * This matches POSIX semantics: the mutex must be locked by the

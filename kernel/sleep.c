@@ -16,6 +16,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 #include <ksched.h>
 #include <kthread.h>
 #include <kswap.h>
@@ -72,6 +73,7 @@ k_ticks_t z_impl_k_sleep_ticks(k_timeout_t timeout)
 	z_mark_thread_as_sleeping(_current);
 
 	(void)z_swap_locked(key);
+	z_tsan_acquire(_current);
 
 	/* There is no meaningful remainder to report for K_FOREVER: reaching
 	 * this point at all means a k_wakeup() cut the sleep short.

@@ -5,6 +5,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 
 #include <zephyr/init.h>
 #include <zephyr/internal/syscall_handler.h>
@@ -168,7 +169,9 @@ void z_timer_expiration_handler(struct _timeout *t)
 
 		SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_timer, expiry, timer);
 
+		z_tsan_acquire(timer);
 		expiry_fn(timer);
+		z_tsan_release(timer);
 
 		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_timer, expiry, timer);
 
@@ -246,6 +249,9 @@ retry:
 	}
 
 out:
+	if (ret == 0) {
+		z_tsan_acquire(timer);
+	}
 	k_spin_unlock(&timer_lock, key);
 
 #ifdef CONFIG_OBJ_CORE_TIMER
@@ -313,6 +319,7 @@ void z_impl_k_timer_start(struct k_timer *timer, k_timeout_t duration,
 
 	timer->period = period;
 	timer_arm(timer);
+	z_tsan_release(timer);
 
 	(void)z_add_timeout(&timer->timeout, z_timer_expiration_handler, duration);
 
@@ -342,6 +349,7 @@ void z_impl_k_timer_stop(struct k_timer *timer)
 		/* Not started, already stopped, or its last expiry was
 		 * delivered. Nothing to stop.
 		 */
+		z_tsan_acquire(timer);
 		k_spin_unlock(&timer_lock, key);
 		return;
 	}
@@ -358,11 +366,16 @@ void z_impl_k_timer_stop(struct k_timer *timer)
 		SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_timer, stop_fn_expiry, timer);
 		k_spin_unlock(&timer_lock, key);
 
+		z_tsan_acquire(timer);
 		timer->stop_fn(timer);
+		z_tsan_release(timer);
 
 		key = k_spin_lock(&timer_lock);
 
 		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_timer, stop_fn_expiry, timer);
+	} else {
+		z_tsan_acquire(timer);
+		z_tsan_release(timer);
 	}
 
 	if (!IS_ENABLED(CONFIG_MULTITHREADING)) {
@@ -395,6 +408,9 @@ uint32_t z_impl_k_timer_status_get(struct k_timer *timer)
 	k_spinlock_key_t key = k_spin_lock(&timer_lock);
 	uint32_t result = timer_count(timer);
 
+	if (result > 0U) {
+		z_tsan_acquire(timer);
+	}
 	timer_count_clear(timer);
 	k_spin_unlock(&timer_lock, key);
 
@@ -430,6 +446,7 @@ uint32_t z_impl_k_timer_status_sync(struct k_timer *timer)
 			k_cpu_atomic_idle(key);
 		} while (true);
 
+		z_tsan_acquire(timer);
 		return result;
 	}
 
@@ -453,6 +470,7 @@ uint32_t z_impl_k_timer_status_sync(struct k_timer *timer)
 	}
 
 	result = timer_count(timer);
+	z_tsan_acquire(timer);
 	timer_count_clear(timer);
 	k_spin_unlock(&timer_lock, key);
 

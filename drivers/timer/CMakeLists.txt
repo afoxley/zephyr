@@ -76,3 +76,5 @@ zephyr_library_sources_ifdef(CONFIG_WCH_SYSTICK_CH32V10X wch_systick_ch32v10x.c)
 zephyr_library_sources_ifdef(CONFIG_XLNX_PSTTC_TIMER xlnx_psttc_timer.c)
 zephyr_library_sources_ifdef(CONFIG_XTENSA_TIMER xtensa_sys_timer.c)
 # zephyr-keep-sorted-stop
+
+zephyr_library_compile_options_ifdef(CONFIG_TSAN -fno-sanitize=thread -DZ_TSAN_KERNEL_INTERNAL=1)

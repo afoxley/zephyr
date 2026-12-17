@@ -11,6 +11,7 @@
 
 
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 
 #include <zephyr/toolchain.h>
 #include <zephyr/linker/sections.h>
@@ -180,8 +181,10 @@ static inline int put_msg_in_queue(struct k_msgq *msgq, const void *data,
 			pending_thread = z_unpend_first_thread_locked(&msgq->wait_q);
 			if (pending_thread != NULL) {
 				/* copy into the receiver's buffer */
+				z_tsan_acquire(msgq);
 				(void)memcpy(pending_thread->base.swap_data, data,
 					     msgq->msg_size);
+				z_tsan_release(msgq);
 				arch_thread_return_value_set(pending_thread, 0);
 				z_sched_ready_locked(pending_thread);
 				resched = true;
@@ -230,7 +233,9 @@ static inline int put_msg_in_queue(struct k_msgq *msgq, const void *data,
 				msgq->read_ptr = slot;
 			}
 			msgq->used_msgs++;
+			z_tsan_acquire(msgq);
 			(void)memcpy(slot, data, msg_size);
+			z_tsan_release(msgq);
 			resched = msgq_handle_poll_events(msgq);
 		}
 		result = 0;
@@ -246,8 +251,12 @@ static inline int put_msg_in_queue(struct k_msgq *msgq, const void *data,
 
 		/* wait for put message success, failure, or timeout */
 		_current->base.swap_data = (void *) data;
+		z_tsan_release(msgq);
 
 		result = z_pend_curr(&msgq->lock, key, &msgq->wait_q, timeout);
+		if (result == 0) {
+			z_tsan_acquire(msgq);
+		}
 
 		if (put_at_back) {
 			SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_msgq, put, msgq, timeout, result);
@@ -348,7 +357,9 @@ int z_impl_k_msgq_get(struct k_msgq *msgq, void *data, k_timeout_t timeout)
 		msgq->read_ptr = next;
 		msgq->used_msgs--;
 
+		z_tsan_acquire(msgq);
 		(void)memcpy(data, slot, msg_size);
+		z_tsan_release(msgq);
 
 		/* sanity-check write_ptr in case we hand the slot to a sender */
 		__ASSERT_NO_MSG((msgq->write_ptr >= msgq->buffer_start) &&
@@ -377,6 +388,7 @@ int z_impl_k_msgq_get(struct k_msgq *msgq, void *data, k_timeout_t timeout)
 
 				(void)memcpy(slot, pending_thread->base.swap_data, msg_size);
 
+				z_tsan_release(msgq);
 				arch_thread_return_value_set(pending_thread, 0);
 				z_sched_ready_locked(pending_thread);
 				resched = true;
@@ -391,8 +403,12 @@ int z_impl_k_msgq_get(struct k_msgq *msgq, void *data, k_timeout_t timeout)
 
 		/* wait for get message success or timeout */
 		_current->base.swap_data = data;
+		z_tsan_release(msgq);
 
 		result = z_pend_curr(&msgq->lock, key, &msgq->wait_q, timeout);
+		if (result == 0) {
+			z_tsan_acquire(msgq);
+		}
 		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_msgq, get, msgq, timeout, result);
 		return result;
 	}
@@ -428,8 +444,10 @@ int z_impl_k_msgq_peek(struct k_msgq *msgq, void *data)
 	key = k_spin_lock(&msgq->lock);
 
 	if (msgq->used_msgs > 0U) {
+		z_tsan_acquire(msgq);
 		/* take first available message from queue */
 		(void)memcpy(data, msgq->read_ptr, msgq->msg_size);
+		z_tsan_release(msgq);
 		result = 0;
 	} else {
 		/* don't wait for a message to become available */
@@ -475,7 +493,9 @@ int z_impl_k_msgq_peek_at(struct k_msgq *msgq, void *data, uint32_t idx)
 			/* wrap-around is required */
 			start_addr = msgq->buffer_start;
 		}
+		z_tsan_acquire(msgq);
 		(void)memcpy(data, start_addr + byte_offset, msgq->msg_size);
+		z_tsan_release(msgq);
 		result = 0;
 	} else {
 		/* don't wait for a message to become available */

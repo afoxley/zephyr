@@ -28,6 +28,7 @@
 #include <zephyr/internal/syscall_handler.h>
 #include <zephyr/tracing/tracing.h>
 #include <zephyr/sys/check.h>
+#include <zephyr/debug/tsan.h>
 
 /* Optional striped locks reduce the performance impact of a system-wide
  * semaphore lock without the significant extra RAM required by per-object
@@ -120,6 +121,7 @@ void z_impl_k_sem_give(struct k_sem *sem)
 	bool resched;
 
 	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_sem, give, sem);
+	z_tsan_release(sem);
 
 	if (z_sched_wake(&sem->wait_q, 0, NULL)) {
 		resched = true;
@@ -176,6 +178,9 @@ int z_impl_k_sem_take(struct k_sem *sem, k_timeout_t timeout)
 	ret = z_pend_curr(lock, key, &sem->wait_q, timeout);
 
 out:
+	if (ret == 0) {
+		z_tsan_acquire(sem);
+	}
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_sem, take, sem, timeout, ret);
 
 	return ret;

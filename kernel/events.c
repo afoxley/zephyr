@@ -23,6 +23,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 
 #include <zephyr/toolchain.h>
 #include <zephyr/sys/dlist.h>
@@ -187,6 +188,7 @@ static uint32_t k_event_post_internal(struct k_event *event, uint32_t events,
 
 	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_event, post, event, events,
 					events_mask);
+	z_tsan_release(event);
 
 	previous_events = event->events & events_mask;
 	events = (event->events & ~events_mask) |
@@ -344,6 +346,9 @@ static uint32_t k_event_wait_internal(struct k_event *event, uint32_t events,
 	}
 
 out:
+	if (rv != 0U) {
+		z_tsan_acquire(event);
+	}
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_event, wait, event, events, rv);
 
 	return rv;

@@ -9,6 +9,7 @@
 
 #include <zephyr/kernel_structs.h>
 #include <kspinlock.h>
+#include <zephyr/debug/tsan.h>
 #include <kernel_internal.h>
 #include <timeout_q.h>
 #include <kthread.h>
@@ -391,6 +392,20 @@ static ALWAYS_INLINE bool z_sched_wake(_wait_q_t *wait_q, int swap_retval, void 
 
 	return ret;
 }
+
+#if defined(Z_TSAN_ACTIVE) && defined(CONFIG_MULTITHREADING) && !defined(CONFIG_SMP)
+void z_tsan_coop_sync_update(const struct k_thread *thread);
+void z_tsan_coop_sync_release(void);
+#else
+static inline void z_tsan_coop_sync_update(const struct k_thread *thread)
+{
+	ARG_UNUSED(thread);
+}
+
+static inline void z_tsan_coop_sync_release(void)
+{
+}
+#endif
 
 #ifdef __cplusplus
 }

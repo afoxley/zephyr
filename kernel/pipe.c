@@ -6,6 +6,7 @@
 #include <zephyr/sys/minmax.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 #include <zephyr/internal/syscall_handler.h>
 #include <ksched.h>
 #include <kthread.h>
@@ -62,7 +63,9 @@ static int wait_for(_wait_q_t *waitq, struct k_pipe *pipe, k_spinlock_key_t *key
 	} else {
 		SYS_PORT_TRACING_OBJ_FUNC_BLOCKING(k_pipe, read, pipe, timeout);
 	}
+	z_tsan_release(pipe);
 	rc = z_pend_curr(&pipe->lock, *key, waitq, timeout);
+	z_tsan_acquire(pipe);
 	*key = k_spin_lock(&pipe->lock);
 	pipe->waiting--;
 	if (unlikely(pipe_resetting(pipe))) {
@@ -118,12 +121,14 @@ static size_t copy_to_pending_readers(struct k_pipe *pipe, bool *need_resched,
 			}
 
 			reader_buf = reader->base.swap_data;
+			z_tsan_acquire(pipe);
 			copy_size = min(len - written,
 					reader_buf->len - reader_buf->used);
 			memcpy(&reader_buf->data[reader_buf->used],
 			       &data[written], copy_size);
 			written += copy_size;
 			reader_buf->used += copy_size;
+			z_tsan_release(pipe);
 
 			if (reader_buf->used < reader_buf->len) {
 				/* This reader wants more: don't unpend. */
@@ -201,7 +206,9 @@ int z_impl_k_pipe_write(struct k_pipe *pipe, const uint8_t *data, size_t len, k_
 			}
 		}
 
+		z_tsan_acquire(pipe);
 		added = ring_buf_put(&pipe->buf, &data[written], len - written);
+		z_tsan_release(pipe);
 
 #ifdef CONFIG_POLL
 		if (added != 0) {
@@ -260,7 +267,9 @@ int z_impl_k_pipe_read(struct k_pipe *pipe, uint8_t *data, size_t len, k_timeout
 			need_resched = z_sched_wake_all(&pipe->space, 0, NULL);
 		}
 
+		z_tsan_acquire(pipe);
 		buf.used += ring_buf_get(&pipe->buf, &data[buf.used], len - buf.used);
+		z_tsan_release(pipe);
 		if (likely(buf.used == len)) {
 			rc = buf.used;
 			break;
@@ -296,6 +305,7 @@ void z_impl_k_pipe_reset(struct k_pipe *pipe)
 		ring_buf_reset(&pipe->buf);
 		if (likely(pipe->waiting != 0)) {
 			pipe->flags |= PIPE_FLAG_RESET;
+			z_tsan_release(pipe);
 			z_sched_wake_all(&pipe->data, 0, NULL);
 			z_sched_wake_all(&pipe->space, 0, NULL);
 		}
@@ -313,6 +323,7 @@ void z_impl_k_pipe_close(struct k_pipe *pipe)
 	key = k_spin_lock(&pipe->lock);
 
 	pipe->flags = 0;
+	z_tsan_release(pipe);
 	need_resched = z_sched_wake_all(&pipe->data, 0, NULL);
 	need_resched |= z_sched_wake_all(&pipe->space, 0, NULL);
 

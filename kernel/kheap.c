@@ -5,6 +5,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 #include <zephyr/init.h>
 #include <zephyr/linker/linker-defs.h>
 #include <zephyr/sys/iterable_sections.h>
@@ -64,6 +65,7 @@ static void *z_heap_alloc_helper(struct k_heap *heap, size_t align, size_t bytes
 	bool blocked_alloc = false;
 
 	while (ret == NULL) {
+		z_tsan_acquire(heap);
 		ret = sys_heap_allocator(&heap->heap, align, bytes);
 
 		if (!IS_ENABLED(CONFIG_MULTITHREADING) || (ret != NULL)) {
@@ -85,10 +87,15 @@ static void *z_heap_alloc_helper(struct k_heap *heap, size_t align, size_t bytes
 			 */
 		}
 
+		z_tsan_release(heap);
 		(void) z_pend_curr(&heap->lock, key, &heap->wait_q, timeout);
 		key = k_spin_lock(&heap->lock);
 	}
 
+	z_tsan_release(heap);
+	if (ret != NULL) {
+		z_tsan_acquire(ret);
+	}
 	k_spin_unlock(&heap->lock, key);
 	return ret;
 }
@@ -156,6 +163,8 @@ void *k_heap_realloc(struct k_heap *heap, void *ptr, size_t bytes, k_timeout_t t
 	void *ret = NULL;
 
 	k_spinlock_key_t key = k_spin_lock(&heap->lock);
+
+	z_tsan_acquire(heap);
 	size_t old_size = (ptr != NULL) ? sys_heap_usable_size(&heap->heap, ptr) : 0U;
 
 	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_heap, realloc, heap, ptr, bytes, timeout);
@@ -163,6 +172,7 @@ void *k_heap_realloc(struct k_heap *heap, void *ptr, size_t bytes, k_timeout_t t
 	__ASSERT(!arch_is_in_isr() || K_TIMEOUT_EQ(timeout, K_NO_WAIT), "");
 
 	while (ret == NULL) {
+		z_tsan_acquire(heap);
 		ret = sys_heap_realloc(&heap->heap, ptr, bytes);
 
 		/* A zero size realloc frees ptr and returns NULL: never retry it */
@@ -175,14 +185,25 @@ void *k_heap_realloc(struct k_heap *heap, void *ptr, size_t bytes, k_timeout_t t
 			break;
 		}
 
+		z_tsan_release(heap);
 		(void) z_pend_curr(&heap->lock, key, &heap->wait_q, timeout);
 		key = k_spin_lock(&heap->lock);
 	}
 
-	if (IS_ENABLED(CONFIG_MULTITHREADING) && (ptr != NULL) &&
-	    ((bytes == 0U) || ((ret != NULL) && (ret != ptr)) ||
-	     ((ret == ptr) && (bytes < old_size) &&
-	      (sys_heap_usable_size(&heap->heap, ret) < old_size))) &&
+	bool freed = (ptr != NULL) &&
+		     ((bytes == 0U) || ((ret != NULL) && (ret != ptr)) ||
+		      ((ret == ptr) && (bytes < old_size) &&
+		       (sys_heap_usable_size(&heap->heap, ret) < old_size)));
+
+	if ((ptr != NULL) && ((bytes == 0U) || ((ret != NULL) && (ret != ptr)))) {
+		z_tsan_release(ptr);
+	}
+	z_tsan_release(heap);
+	if (ret != NULL) {
+		z_tsan_acquire(ret);
+	}
+
+	if (IS_ENABLED(CONFIG_MULTITHREADING) && freed &&
 	    (z_unpend_all(&heap->wait_q) != 0)) {
 		z_reschedule(&heap->lock, key);
 	} else {
@@ -198,7 +219,12 @@ void k_heap_free(struct k_heap *heap, void *mem)
 {
 	k_spinlock_key_t key = k_spin_lock(&heap->lock);
 
+	z_tsan_acquire(heap);
 	sys_heap_free(&heap->heap, mem);
+	if (mem != NULL) {
+		z_tsan_release(mem);
+	}
+	z_tsan_release(heap);
 
 	SYS_PORT_TRACING_OBJ_FUNC(k_heap, free, heap);
 	if (IS_ENABLED(CONFIG_MULTITHREADING) && (z_unpend_all(&heap->wait_q) != 0)) {

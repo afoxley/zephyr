@@ -79,3 +79,25 @@ if(NOT CONFIG_LOG_MODE_MINIMAL)
 else()
   zephyr_sources(log_minimal.c)
 endif()
+
+if(CONFIG_TSAN)
+  # log_core/log_mgmt intentionally read dynamic log filter masks without
+  # atomics on the logging hot path while filter_set() updates them.
+  set_property(
+    SOURCE
+      log_core.c
+      log_mgmt.c
+      log_cache.c
+      log_msg.c
+      log_output.c
+      log_cmds.c
+      log_output_dict.c
+      log_output_syst.c
+      log_output_custom.c
+      log_multidomain_link.c
+      log_link_ipc_service.c
+      log_minimal.c
+    TARGET_DIRECTORY zephyr
+    APPEND PROPERTY COMPILE_OPTIONS -fno-sanitize=thread
+  )
+endif()

@@ -8,6 +8,7 @@
 #define DT_DRV_COMPAT zephyr_native_pty_uart
 
 #include <stdbool.h>
+#include <zephyr/debug/tsan.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/atomic.h>
@@ -306,6 +307,8 @@ static int np_uart_poll_in(const struct device *dev, unsigned char *p_char)
 	struct native_pty_status *data = dev->data;
 
 	int ret = np_uart_read_n(data, p_char, 1);
+
+	z_tsan_release(&data->in_fd);
 
 	if (ret == -1) {
 		return -1;
@@ -834,6 +837,7 @@ static void np_add_uart_options(void)
 
 #define NATIVE_PTY_CLEANUP(inst)                                                                \
 	if ((!native_pty_status_##inst.on_stdinout) && (native_pty_status_##inst.in_fd != 0)) { \
+		z_tsan_acquire(&native_pty_status_##inst.in_fd);                                \
 		nsi_host_close(native_pty_status_##inst.in_fd);                                 \
 		native_pty_status_##inst.in_fd = 0;                                             \
 	}

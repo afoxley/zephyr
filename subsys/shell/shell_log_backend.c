@@ -5,6 +5,7 @@
  */
 
 #include <zephyr/shell/shell_log_backend.h>
+#include <zephyr/debug/tsan.h>
 #include <zephyr/shell/shell.h>
 #include "shell_ops.h"
 #include <zephyr/logging/log_ctrl.h>
@@ -42,6 +43,7 @@ void z_shell_log_backend_enable(const struct shell_log_backend *backend,
 		fifo_reset(backend);
 		log_output_ctx_set(backend->log_output, ctx);
 		backend->control_block->dropped_cnt = 0;
+		z_tsan_release(&backend->control_block->state);
 		backend->control_block->state = SHELL_LOG_BACKEND_ENABLED;
 		/*
 		 * Activate the backend in the logging core as the last step.
@@ -100,6 +102,7 @@ static void panic(const struct log_backend *const backend)
 	err = sh->iface->api->enable(sh->iface, true);
 
 	if (err == 0) {
+		z_tsan_release(&sh->log_backend->control_block->state);
 		sh->log_backend->control_block->state =
 						SHELL_LOG_BACKEND_PANIC;
 		z_flag_sync_mode_set(sh, true);
@@ -261,6 +264,7 @@ static void process(const struct log_backend *const backend,
 
 	switch (sh->log_backend->control_block->state) {
 	case SHELL_LOG_BACKEND_ENABLED:
+		z_tsan_acquire(&sh->log_backend->control_block->state);
 		if (IS_ENABLED(CONFIG_LOG_MODE_IMMEDIATE)) {
 			process_log_msg(sh, log_output, msg, true, colors);
 		} else {
@@ -276,6 +280,7 @@ static void process(const struct log_backend *const backend,
 
 		break;
 	case SHELL_LOG_BACKEND_PANIC:
+		z_tsan_acquire(&sh->log_backend->control_block->state);
 		process_log_msg(sh, log_output, msg, false, colors);
 
 		break;

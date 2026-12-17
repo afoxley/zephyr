@@ -16,3 +16,5 @@ endif()
 zephyr_library_sources(
   posix_core_nsi.c
 )
+
+zephyr_library_compile_options_ifdef(CONFIG_TSAN -fno-sanitize=thread -DZ_TSAN_KERNEL_INTERNAL=1)

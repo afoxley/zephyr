@@ -16,6 +16,7 @@
 #include <stdbool.h>
 
 #include <zephyr/arch/cpu.h>
+#include <zephyr/debug/tsan.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/__assert.h>
 #include <zephyr/sys/time_units.h>
@@ -223,6 +224,10 @@ static ALWAYS_INLINE k_spinlock_key_t k_spin_lock(struct k_spinlock *l)
 #endif /* CONFIG_TICKET_SPINLOCKS */
 #endif /* CONFIG_SMP */
 	z_spinlock_validate_post(l);
+#if defined(Z_TSAN_ACTIVE) && !defined(Z_TSAN_KERNEL_INTERNAL)
+	z_tsan_mutex_pre_lock(l, 0);
+	z_tsan_mutex_post_lock(l, 0, 0);
+#endif
 
 	return k;
 }
@@ -280,6 +285,10 @@ static ALWAYS_INLINE int k_spin_trylock(struct k_spinlock *l, k_spinlock_key_t *
 #endif /* CONFIG_TICKET_SPINLOCKS */
 #endif /* CONFIG_SMP */
 	z_spinlock_validate_post(l);
+#if defined(Z_TSAN_ACTIVE) && !defined(Z_TSAN_KERNEL_INTERNAL)
+	z_tsan_mutex_pre_lock(l, z_tsan_mutex_try_lock);
+	z_tsan_mutex_post_lock(l, z_tsan_mutex_try_lock, 0);
+#endif
 
 	k->key = key;
 
@@ -346,6 +355,10 @@ static ALWAYS_INLINE void k_spin_unlock(struct k_spinlock *l,
 	(void)atomic_clear(&l->locked);
 #endif /* CONFIG_TICKET_SPINLOCKS */
 #endif /* CONFIG_SMP */
+#if defined(Z_TSAN_ACTIVE) && !defined(Z_TSAN_KERNEL_INTERNAL)
+	z_tsan_mutex_pre_unlock(l, 0);
+	z_tsan_mutex_post_unlock(l, 0);
+#endif
 	arch_irq_unlock(key.key);
 }
 

@@ -60,6 +60,22 @@
 
 #define NCT_DEBUG_PRINTS 0
 
+#if defined(ZEPHYR_TSAN_ENABLED) || defined(CONFIG_TSAN)
+extern void AnnotateIgnoreSyncBegin(const char *f, int l);
+extern void AnnotateIgnoreSyncEnd(const char *f, int l);
+extern void __tsan_acquire(void *addr);
+extern void __tsan_release(void *addr);
+#define NCT_TSAN_IGNORE_SYNC_BEGIN() AnnotateIgnoreSyncBegin(__FILE__, __LINE__)
+#define NCT_TSAN_IGNORE_SYNC_END() AnnotateIgnoreSyncEnd(__FILE__, __LINE__)
+#define NCT_TSAN_ACQUIRE(addr) __tsan_acquire((void *)(addr))
+#define NCT_TSAN_RELEASE(addr) __tsan_release((void *)(addr))
+#else
+#define NCT_TSAN_IGNORE_SYNC_BEGIN() do { } while (0)
+#define NCT_TSAN_IGNORE_SYNC_END() do { } while (0)
+#define NCT_TSAN_ACQUIRE(addr) ((void)(addr))
+#define NCT_TSAN_RELEASE(addr) ((void)(addr))
+#endif
+
 /* For pthread_setname_np() */
 #undef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -177,7 +193,9 @@ static void nct_wait_until_allowed(struct threads_table_el *tt_el, int this_th_n
 	NCT_DEBUG("Thread [%i] %i: %s: Waiting to be allowed to run\n",
 		  tt_el->thead_cnt, this_th_nbr, __func__);
 
+	NCT_TSAN_IGNORE_SYNC_BEGIN();
 	NSI_SAFE_CALL(nct_sem_rewait(&tt_el->sema));
+	NCT_TSAN_IGNORE_SYNC_END();
 
 	if (tt_el->nct_status->terminate) {
 		nct_exit_this_thread();
@@ -203,7 +221,9 @@ static void nct_let_run(struct nct_status_t *this, int next_allowed_th)
 	NCT_DEBUG("%s: We let thread [%i] %i run\n", __func__, tt_el->thead_cnt, next_allowed_th);
 
 	this->currently_allowed_thread = next_allowed_th;
+	NCT_TSAN_IGNORE_SYNC_BEGIN();
 	NSI_SAFE_CALL(sem_post(&tt_el->sema));
+	NCT_TSAN_IGNORE_SYNC_END();
 }
 
 /**
@@ -227,6 +247,7 @@ void nct_swap_threads(void *this_arg, int next_allowed_thread_nbr)
 	int this_th_nbr = this->currently_allowed_thread;
 	struct threads_table_el *tt_el = ttable_get_element(this, this_th_nbr);
 
+	NCT_TSAN_RELEASE(&this->terminate);
 	nct_let_run(this, next_allowed_thread_nbr);
 
 	if (this_th_nbr == -1) { /* This is the first time a thread was swapped in */
@@ -258,6 +279,8 @@ void nct_first_thread_start(void *this_arg, int next_allowed_thread_nbr)
 {
 	struct nct_status_t *this = (struct nct_status_t *)this_arg;
 
+	NCT_TSAN_RELEASE(this);
+	NCT_TSAN_RELEASE(&this->terminate);
 	nct_let_run(this, next_allowed_thread_nbr);
 	NCT_DEBUG("%s: Init thread dying now (rel mut)\n", __func__);
 	nct_exit_this_thread();
@@ -287,6 +310,7 @@ static void *nct_thread_starter(void *arg_el)
 
 	/* Let's wait until the thread is swapped in */
 	nct_wait_until_allowed(tt_el, thread_idx);
+	NCT_TSAN_ACQUIRE(this);
 
 	this->fptr(tt_el->payload);
 
@@ -510,6 +534,7 @@ void nct_clean_up(void *this_arg)
 	}
 
 	this->terminate = true;
+	NCT_TSAN_ACQUIRE(&this->terminate);
 
 #if NCT_ENABLE_CANCEL
 	if (this->all_threads_released) {
@@ -523,7 +548,9 @@ void nct_clean_up(void *this_arg)
 		if (tt_el->state != USED) {
 			continue;
 		}
+		NCT_TSAN_IGNORE_SYNC_BEGIN();
 		NSI_SAFE_CALL(sem_post(&tt_el->sema));
+		NCT_TSAN_IGNORE_SYNC_END();
 	}
 #endif
 
@@ -569,7 +596,9 @@ void nct_abort_thread(void *this_arg, int thread_idx)
 
 		NCT_DEBUG("Aborting not scheduled thread [%i] %i\n", tt_el->thead_cnt, thread_idx);
 		tt_el->state = ABORTING;
+		NCT_TSAN_IGNORE_SYNC_BEGIN();
 		NSI_SAFE_CALL(sem_post(&tt_el->sema));
+		NCT_TSAN_IGNORE_SYNC_END();
 	}
 }
 

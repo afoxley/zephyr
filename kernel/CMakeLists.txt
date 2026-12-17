@@ -193,6 +193,14 @@ else()
 
   target_link_libraries(kernel zephyr_interface)
 
+  if(CONFIG_TSAN)
+    # Link an INTERFACE library after zephyr_interface so -fno-sanitize=* flags
+    # appear later on the compiler command line than zephyr_interface's -fsanitize=*.
+    add_library(kernel_tsan_opts INTERFACE)
+    target_compile_options(kernel_tsan_opts INTERFACE -fno-sanitize=thread -DZ_TSAN_KERNEL_INTERNAL=1)
+    target_link_libraries(kernel kernel_tsan_opts)
+  endif()
+
 endif()
 
 # Optionally build kernel sources without LTO

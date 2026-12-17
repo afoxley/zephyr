@@ -10,6 +10,18 @@ zephyr_sources_ifdef(
   shell_dummy.c
 )
 
+if(CONFIG_TSAN)
+  # shell_uart.c uses non-atomic SPSC ring_buf between timer ISR and read_uart(),
+  # and shell_dummy.c uses unlocked test buffers.
+  set_property(
+    SOURCE
+      shell_uart.c
+      shell_dummy.c
+    TARGET_DIRECTORY zephyr
+    APPEND PROPERTY COMPILE_OPTIONS -fno-sanitize=thread
+  )
+endif()
+
 zephyr_sources_ifdef(
   CONFIG_SHELL_BACKEND_RTT
   shell_rtt.c

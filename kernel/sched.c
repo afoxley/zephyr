@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 #include <kspinlock.h>
 #include <ksched.h>
 #include <scheduler.h>
@@ -477,6 +478,10 @@ bool z_thread_prio_set(struct k_thread *thread, int prio)
 		} else {
 			thread->base.prio = prio;
 		}
+
+		if (!arch_is_in_isr() && (thread == _current)) {
+			z_tsan_coop_sync_update(_current);
+		}
 	}
 
 	SYS_PORT_TRACING_OBJ_FUNC(k_thread, sched_priority_set, thread, prio);
@@ -497,6 +502,53 @@ void z_reschedule_irqlock(uint32_t key)
 		irq_unlock(key);
 	}
 }
+
+#if defined(Z_TSAN_ACTIVE) && defined(CONFIG_MULTITHREADING) && !defined(CONFIG_SMP)
+/*
+ * On uniprocessor Zephyr, cooperative threads (prio < 0, excluding MetaIRQs)
+ * and threads holding k_sched_lock() cannot preempt each other. Model this
+ * mutual exclusion in TSan with a single release/acquire synchronization token
+ * held while a non-preemptible thread is actively running on the CPU.
+ *
+ * Preemptible threads without k_sched_lock(), MetaIRQ threads, and ISRs never
+ * acquire or release this token, so real races between cooperative code and
+ * preemptible threads, MetaIRQs, or ISRs are still detected.
+ *
+ * Uses release/acquire edges rather than __tsan_mutex_* so user locks taken
+ * inside cooperative code or around k_sched_lock() do not trigger false TSan
+ * lock-order-inversion warnings.
+ */
+static int z_tsan_coop_lock;
+static __thread bool z_tsan_holds_coop_lock;
+
+static inline bool z_tsan_thread_needs_coop_sync(const struct k_thread *thread)
+{
+	return (thread != NULL) && !z_is_idle_thread_object(thread) &&
+	       !is_thread_dummy(thread) && !thread_is_metairq(thread) &&
+	       !thread_is_preemptible(thread);
+}
+
+void z_tsan_coop_sync_update(const struct k_thread *thread)
+{
+	bool want = z_tsan_thread_needs_coop_sync(thread);
+
+	if (want && !z_tsan_holds_coop_lock) {
+		z_tsan_acquire(&z_tsan_coop_lock);
+		z_tsan_holds_coop_lock = true;
+	} else if (!want && z_tsan_holds_coop_lock) {
+		z_tsan_release(&z_tsan_coop_lock);
+		z_tsan_holds_coop_lock = false;
+	}
+}
+
+void z_tsan_coop_sync_release(void)
+{
+	if (z_tsan_holds_coop_lock) {
+		z_tsan_release(&z_tsan_coop_lock);
+		z_tsan_holds_coop_lock = false;
+	}
+}
+#endif /* Z_TSAN_ACTIVE && CONFIG_MULTITHREADING && !CONFIG_SMP */
 
 #ifdef CONFIG_USE_SWITCH
 static ALWAYS_INLINE int swap_switch(unsigned int key, bool release_global_lock)
@@ -687,6 +739,7 @@ static void halt_thread(struct k_thread *thread, uint8_t new_state, k_spinlock_k
 					(void)z_sched_spinlock_lock();
 				} while (z_try_abort_thread_timeout(thread) == -EAGAIN);
 			}
+			z_tsan_release(thread);
 			unpend_all(&thread->join_queue);
 
 			/* Edge case: aborting _current from within an

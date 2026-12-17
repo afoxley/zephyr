@@ -175,5 +175,24 @@ if(NOT ${LLVM_SANITIZERS_ARG} STREQUAL "")
   target_compile_options(native_simulator INTERFACE ${LLVM_SANITIZERS_ARG})
 endif()
 
+if(CONFIG_TSAN)
+  zephyr_compile_options(
+    -fsanitize=thread
+    -fno-omit-frame-pointer
+    -DZEPHYR_TSAN_ENABLED=1
+  )
+  # Keep the native_simulator runner uninstrumented so nct.c swap semaphores
+  # respect AnnotateIgnoreSyncBegin/End, while building PIE-compatible runner
+  # objects and linking the TSan runtime into the final executable.
+  target_compile_options(native_simulator INTERFACE
+    -DZEPHYR_TSAN_ENABLED=1
+    -fPIC
+  )
+  target_link_options(native_simulator INTERFACE
+    -fsanitize=thread
+    -pie
+  )
+endif()
+
 include(natsim_optional.cmake)
 add_subdirectory(core)

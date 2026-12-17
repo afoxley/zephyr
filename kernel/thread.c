@@ -12,6 +12,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 #include <zephyr/spinlock.h>
 #include <zephyr/sys/math_extras.h>
 #include <zephyr/sys/clock.h>
@@ -1750,6 +1751,7 @@ void z_impl_k_wakeup(k_tid_t thread)
 	k_spinlock_key_t key = z_sched_spinlock_lock();
 
 	if (z_is_thread_sleeping(thread)) {
+		z_tsan_release(thread);
 		(void)z_try_abort_thread_timeout(thread);
 		z_mark_thread_as_not_sleeping(thread);
 		z_sched_ready_locked(thread);
@@ -1821,11 +1823,17 @@ int z_impl_k_thread_join(struct k_thread *thread, k_timeout_t timeout)
 
 		SYS_PORT_TRACING_OBJ_FUNC_BLOCKING(k_thread, join, thread, timeout);
 		ret = z_swap_locked(key);
+		if (ret == 0) {
+			z_tsan_acquire(thread);
+		}
 		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_thread, join, thread, timeout, ret);
 
 		return ret;
 	}
 
+	if (ret == 0) {
+		z_tsan_acquire(thread);
+	}
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_thread, join, thread, timeout, ret);
 
 	z_sched_spinlock_unlock(key);

@@ -46,3 +46,22 @@ zephyr_sources_ifdef(
   CONFIG_SHELL_WILDCARD
   shell_wildcard.c
   )
+
+if(CONFIG_TSAN)
+  # shell_start()/shell_execute_cmd() access sh->ctx->state without atomics and
+  # shell_log_backend.c shares backend filter state directly with log_core.
+  set_property(
+    SOURCE
+      shell.c
+      shell_fprintf.c
+      shell_utils.c
+      shell_ops.c
+      shell_log_backend.c
+      shell_help.c
+      shell_cmds.c
+      shell_history.c
+      shell_wildcard.c
+    TARGET_DIRECTORY zephyr
+    APPEND PROPERTY COMPILE_OPTIONS -fno-sanitize=thread
+  )
+endif()

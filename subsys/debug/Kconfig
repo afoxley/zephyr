@@ -109,6 +109,28 @@ config MSAN
 	  or the other (but can combine it with CONFIG_UBSAN if you
 	  like)
 
+config TSAN
+	bool "Build with thread sanitizer"
+	depends on ARCH_POSIX && 64BIT && !ASAN && !MSAN
+	help
+	  Builds Zephyr with ThreadSanitizer enabled on 64-bit native_sim
+	  (native_sim/native/64). Core kernel, POSIX arch, native_sim board,
+	  timer, and native_simulator runner libraries are compiled without
+	  TSan instrumentation while per-object TSan hooks annotate Zephyr
+	  synchronization, cooperative scheduling, and memory primitives.
+	  Cannot be combined with CONFIG_ASAN or CONFIG_MSAN.
+
+config TSAN_DEFAULT_BT_SUPPRESSIONS
+	bool "Default TSan suppressions for Bluetooth host getters"
+	depends on TSAN && BT
+	default y
+	help
+	  When ThreadSanitizer is enabled via CONFIG_TSAN, install a default
+	  __tsan_default_suppressions() hook for known upstream Bluetooth host
+	  getter races (bt_conn_get_info, bt_conn_enc_key_size,
+	  bt_conn_get_security). Disable this if the application provides its
+	  own __tsan_default_suppressions() hook.
+
 config STACK_USAGE
 	bool "Generate stack usage information"
 	help

@@ -6,3 +6,5 @@ zephyr_library_sources_ifdef(
   buf.c
   buf_simple.c
   )
+
+zephyr_library_compile_options_ifdef(CONFIG_TSAN -fno-sanitize=thread)

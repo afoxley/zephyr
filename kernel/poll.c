@@ -16,6 +16,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 #include <kernel_internal.h>
 #include <wait_q.h>
 #include <ksched.h>
@@ -306,6 +307,17 @@ static int signal_poller(struct k_poll_event *event, uint32_t state)
 	return 0;
 }
 
+static inline void tsan_acquire_ready_events(struct k_poll_event *events,
+					     int num_events)
+{
+	for (int i = 0; i < num_events; i++) {
+		if (events[i].state != K_POLL_STATE_NOT_READY &&
+		    events[i].obj != NULL) {
+			z_tsan_acquire(events[i].obj);
+		}
+	}
+}
+
 int z_impl_k_poll(struct k_poll_event *events, int num_events,
 		  k_timeout_t timeout)
 {
@@ -335,6 +347,7 @@ int z_impl_k_poll(struct k_poll_event *events, int num_events,
 	if (!poller->is_polling) {
 		clear_event_registrations(events, events_registered, key);
 		k_spin_unlock(&poll_lock, key);
+		tsan_acquire_ready_events(events, num_events);
 
 		SYS_PORT_TRACING_FUNC_EXIT(k_poll_api, poll, events, 0);
 
@@ -367,6 +380,10 @@ int z_impl_k_poll(struct k_poll_event *events, int num_events,
 	key = k_spin_lock(&poll_lock);
 	clear_event_registrations(events, events_registered, key);
 	k_spin_unlock(&poll_lock, key);
+
+	if (swap_rc == 0) {
+		tsan_acquire_ready_events(events, num_events);
+	}
 
 	SYS_PORT_TRACING_FUNC_EXIT(k_poll_api, poll, events, swap_rc);
 
@@ -557,6 +574,9 @@ void z_impl_k_poll_signal_check(struct k_poll_signal *sig,
 {
 	*signaled = sig->signaled;
 	*result = sig->result;
+	if (*signaled != 0U) {
+		z_tsan_acquire(sig);
+	}
 
 	SYS_PORT_TRACING_FUNC(k_poll_api, signal_check, sig);
 }
@@ -578,6 +598,7 @@ int z_impl_k_poll_signal_raise(struct k_poll_signal *sig, int result)
 	k_spinlock_key_t key = k_spin_lock(&poll_lock);
 	struct k_poll_event *poll_event;
 
+	z_tsan_release(sig);
 	sig->result = result;
 	sig->signaled = 1U;
 
@@ -632,6 +653,7 @@ static void triggered_work_handler(struct k_work *work)
 		clear_event_registrations(twork->events,
 					  twork->num_events, key);
 		k_spin_unlock(&poll_lock, key);
+		tsan_acquire_ready_events(twork->events, twork->num_events);
 	}
 
 	/* Drop work ownership and execute real handler. */
@@ -656,6 +678,7 @@ static void triggered_work_expiration_handler(struct _timeout *timeout)
 
 	twork->poller.is_polling = false;
 	twork->poll_result = -EAGAIN;
+	z_tsan_acquire(&twork->work);
 	z_work_submit_to_queue(twork->workq, &twork->work);
 
 	k_spin_unlock(&poll_lock, key);
@@ -676,6 +699,7 @@ static int signal_triggered_work(struct k_poll_event *event, uint32_t status)
 		poller->is_polling = false;
 		(void)z_try_abort_timeout(&twork->timeout);
 		twork->poll_result = 0;
+		z_tsan_acquire(&twork->work);
 		z_work_submit_to_queue(work_q, &twork->work);
 	}
 
@@ -808,6 +832,7 @@ int k_work_poll_submit_to_queue(struct k_work_q *work_q,
 			 "Some events were not registered!\n");
 
 		/* Setup timeout if such action is requested */
+		z_tsan_release(&work->work);
 		(void)z_add_timeout(&work->timeout, triggered_work_expiration_handler, timeout);
 
 		/* From now, any event will result in submitted work. */
@@ -840,6 +865,9 @@ int k_work_poll_submit_to_queue(struct k_work_q *work_q,
 	/* Clear registrations. */
 	clear_event_registrations(events, events_registered, key);
 	k_spin_unlock(&poll_lock, key);
+	if (work->poll_result == 0) {
+		tsan_acquire_ready_events(events, num_events);
+	}
 
 	/* Submit work. */
 	k_work_submit_to_queue(work_q, &work->work);

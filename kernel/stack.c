@@ -10,6 +10,7 @@
 
 #include <zephyr/sys/math_extras.h>
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 
 #include <zephyr/toolchain.h>
 #include <ksched.h>
@@ -139,6 +140,7 @@ int z_impl_k_stack_push(struct k_stack *stack, stack_data_t data)
 		goto out;
 	}
 
+	z_tsan_release(stack);
 	if (z_sched_wake(&stack->wait_q, 0, (void *)data)) {
 		z_reschedule(&stack->lock, key);
 		goto end;
@@ -178,6 +180,7 @@ int z_impl_k_stack_pop(struct k_stack *stack, stack_data_t *data,
 	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_stack, pop, stack, timeout);
 
 	if (likely(stack->next > stack->base)) {
+		z_tsan_acquire(stack);
 		stack->next--;
 		*data = *(stack->next);
 		k_spin_unlock(&stack->lock, key);
@@ -204,6 +207,7 @@ int z_impl_k_stack_pop(struct k_stack *stack, stack_data_t *data,
 		return result;
 	}
 
+	z_tsan_acquire(stack);
 	*data = (stack_data_t)_current->base.swap_data;
 
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_stack, pop, stack, timeout, 0);

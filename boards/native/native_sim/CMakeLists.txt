@@ -16,6 +16,12 @@ if(CONFIG_NATIVE_SIM_REBOOT)
   target_sources(native_simulator INTERFACE reboot_bottom.c)
 endif()
 
+if(CONFIG_TSAN AND CONFIG_TSAN_DEFAULT_BT_SUPPRESSIONS)
+  target_sources(native_simulator INTERFACE tsan_suppressions.c)
+endif()
+
+zephyr_library_compile_options_ifdef(CONFIG_TSAN -fno-sanitize=thread -DZ_TSAN_KERNEL_INTERNAL=1)
+
 zephyr_include_directories(
   ${NSI_DIR}/common/src/include
   ${NSI_DIR}/native/src/include

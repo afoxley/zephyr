@@ -13,6 +13,7 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/arch/cfi.h>
+#include <zephyr/debug/tsan.h>
 #include <kernel_internal.h>
 
 #ifdef CONFIG_CURRENT_THREAD_USE_TLS
@@ -58,8 +59,10 @@ FUNC_NORETURN void z_thread_entry(k_thread_entry_t entry,
 	__stack_chk_guard = stack_guard;
 	__stack_chk_guard <<= 8;
 #endif	/* CONFIG_STACK_CANARIES_TLS */
+	z_tsan_acquire(k_sched_current_thread_query());
 	entry(p1, p2, p3);
 
+	z_tsan_release(k_sched_current_thread_query());
 	k_thread_abort(k_current_get());
 
 	/*

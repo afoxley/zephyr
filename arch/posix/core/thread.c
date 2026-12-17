@@ -120,6 +120,8 @@ int arch_thread_name_set(struct k_thread *thread, const char *str)
 void posix_arch_thread_entry(void *pa_thread_status)
 {
 	posix_thread_status_t *ptr = pa_thread_status;
+
+	z_tsan_coop_sync_update(_current);
 	posix_irq_full_unlock();
 	z_thread_entry(ptr->entry_point, ptr->arg1, ptr->arg2, ptr->arg3);
 }

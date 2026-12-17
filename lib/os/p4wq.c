@@ -6,6 +6,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/p4wq.h>
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 #include <zephyr/init.h>
 #include <zephyr/sys/iterable_sections.h>
 /* private kernel APIs */
@@ -114,6 +115,8 @@ static FUNC_NORETURN void p4wq_loop(void *p0, void *p1, void *p2)
 				}
 			}
 		} else {
+			z_tsan_mutex_pre_unlock(&queue->lock, 0);
+			z_tsan_mutex_post_unlock(&queue->lock, 0);
 			z_pend_curr(&queue->lock, k, &queue->waitq, K_FOREVER);
 			k = k_spin_lock(&queue->lock);
 		}

@@ -27,6 +27,7 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/buf.h>
 #include <zephyr/bluetooth/hci.h>
+#include <zephyr/debug/tsan.h>
 #include <zephyr/drivers/bluetooth.h>
 
 #define LOG_LEVEL CONFIG_BT_HCI_DRIVER_LOG_LEVEL
@@ -301,6 +302,7 @@ static void rx_thread(void *p1, void *p2, void *p3)
 			LOG_ERR("Connection closed by the peer");
 			break;
 		}
+		z_tsan_acquire(&uc->fd);
 
 		frame_size += len;
 
@@ -377,6 +379,7 @@ static int uc_send(const struct device *dev, struct net_buf *buf)
 		return -nsi_host_get_errno();
 	}
 
+	z_tsan_release(&uc->fd);
 	net_buf_unref(buf);
 	return 0;
 }

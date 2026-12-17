@@ -59,6 +59,7 @@
 #include <zephyr/sys/check.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/llext/symbol.h>
+#include <zephyr/debug/tsan.h>
 LOG_MODULE_DECLARE(os, CONFIG_KERNEL_LOG_LEVEL);
 
 /*
@@ -111,6 +112,7 @@ static int mutex_init(struct k_mutex *mutex, bool refuse_if_owned)
 #endif /* CONFIG_OBJ_CORE_MUTEX */
 
 	SYS_PORT_TRACING_OBJ_INIT(k_mutex, mutex, 0);
+	z_tsan_mutex_create(mutex, z_tsan_mutex_linker_init | z_tsan_mutex_write_reentrant);
 
 	return 0;
 }
@@ -290,6 +292,9 @@ int z_impl_k_mutex_lock(struct k_mutex *mutex, k_timeout_t timeout)
 
 		k_spin_unlock(&mutex_lock, key);
 
+		z_tsan_mutex_pre_lock(mutex, z_tsan_mutex_write_reentrant);
+		z_tsan_mutex_post_lock(mutex, z_tsan_mutex_write_reentrant, 0);
+
 		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_mutex, lock, mutex, timeout, 0);
 
 		return 0;
@@ -393,6 +398,11 @@ int z_impl_k_mutex_lock(struct k_mutex *mutex, k_timeout_t timeout)
 		z_pend_curr_handler(&mutex_lock, key, &mutex->wait_q, timeout, z_thread_timeout);
 #endif /* Z_MUTEX_PI_ENABLED && CONFIG_SYS_CLOCK_EXISTS */
 
+	if (got_mutex == 0) {
+		z_tsan_mutex_pre_lock(mutex, z_tsan_mutex_write_reentrant);
+		z_tsan_mutex_post_lock(mutex, z_tsan_mutex_write_reentrant, 0);
+	}
+
 	LOG_DBG("on mutex %p got_mutex value: %d", mutex, got_mutex);
 
 	LOG_DBG("%p got mutex %p (y/n): %c", _current, mutex,
@@ -467,6 +477,9 @@ int z_impl_k_mutex_unlock(struct k_mutex *mutex)
 	 * undefined behavior.
 	 */
 	__ASSERT_NO_MSG(mutex->lock_count > 0U);
+
+	z_tsan_mutex_pre_unlock(mutex, 0);
+	z_tsan_mutex_post_unlock(mutex, 0);
 
 	LOG_DBG("mutex %p lock_count: %d", mutex, mutex->lock_count);
 

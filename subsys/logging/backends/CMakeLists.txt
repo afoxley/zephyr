@@ -34,6 +34,14 @@ zephyr_sources_ifdef(
   CONFIG_LOG_BACKEND_NATIVE_POSIX
   log_backend_native_posix.c
 )
+if(CONFIG_TSAN AND CONFIG_LOG_BACKEND_NATIVE_POSIX)
+  # log_backend_native_posix.c writes to an unlocked static line buffer in char_out().
+  set_property(
+    SOURCE log_backend_native_posix.c
+    TARGET_DIRECTORY zephyr
+    APPEND PROPERTY COMPILE_OPTIONS -fno-sanitize=thread
+  )
+endif()
 
 zephyr_sources_ifdef(
   CONFIG_LOG_BACKEND_NET

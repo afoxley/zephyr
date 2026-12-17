@@ -11,6 +11,7 @@
  */
 
 #include <zephyr/kernel.h>
+#include <zephyr/debug/tsan.h>
 #include <wait_q.h>
 #include <zephyr/spinlock.h>
 #include <errno.h>
@@ -325,6 +326,10 @@ static int submit_to_queue_locked(struct k_work *work,
 {
 	int ret = 0;
 
+	if (!flag_test(&work->flags, K_WORK_CANCELING_BIT)) {
+		z_tsan_release(work);
+	}
+
 	if (flag_test(&work->flags, K_WORK_CANCELING_BIT)) {
 		/* Disallowed */
 		ret = -EBUSY;
@@ -480,6 +485,7 @@ bool k_work_flush(struct k_work *work,
 
 		(void)k_sem_take(&flusher->sem, K_FOREVER);
 	}
+	z_tsan_acquire(work);
 
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_work, flush, work, need_flush);
 
@@ -596,6 +602,7 @@ bool k_work_cancel_sync(struct k_work *work,
 
 		(void)k_sem_take(&canceller->sem, K_FOREVER);
 	}
+	z_tsan_acquire(work);
 
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_work, cancel_sync, work, sync, pending);
 	return pending;
@@ -754,7 +761,10 @@ static void work_queue_main(void *workq_ptr, void *p2, void *p3)
 
 		__ASSERT_NO_MSG(handler != NULL);
 		SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_work, handler, work);
+		z_tsan_acquire(work);
 		handler(work);
+		z_tsan_release(work);
+		z_tsan_release(queue);
 		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_work, handler, work);
 
 		/* Mark the work item as no longer running and deal
@@ -932,6 +942,10 @@ int k_work_queue_drain(struct k_work_q *queue,
 		k_spin_unlock(&work_lock, key);
 	}
 
+	if (ret >= 0) {
+		z_tsan_acquire(queue);
+	}
+
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_work_queue, drain, queue, ret);
 
 	return ret;
@@ -1021,6 +1035,7 @@ static void work_timeout(struct _timeout *to)
 	 * got here first, the bit is clear and we bail.
 	 */
 	if (flag_test_and_clear(&wp->flags, K_WORK_DELAYED_BIT)) {
+		z_tsan_acquire(wp);
 		queue = dw->queue;
 		(void)submit_to_queue_locked(wp, &queue);
 	}
@@ -1093,6 +1108,7 @@ static int schedule_for_queue_locked(struct k_work_q **queuep,
 
 	flag_set(&work->flags, K_WORK_DELAYED_BIT);
 	dwork->queue = *queuep;
+	z_tsan_release(work);
 
 	/* Add timeout */
 	(void)z_add_timeout(&dwork->timeout, work_timeout, delay);
@@ -1176,6 +1192,8 @@ int k_work_schedule_for_queue(struct k_work_q *queue, struct k_work_delayable *d
 	/* Schedule the work item if it's idle or running. */
 	if ((work_busy_get_locked(work) & ~K_WORK_RUNNING) == 0U) {
 		ret = schedule_for_queue_locked(&queue, dwork, delay);
+	} else if (!flag_test(&work->flags, K_WORK_CANCELING_BIT)) {
+		z_tsan_release(work);
 	}
 
 	k_spin_unlock(&work_lock, key);
@@ -1274,6 +1292,7 @@ bool k_work_cancel_delayable_sync(struct k_work_delayable *dwork,
 	if (need_wait) {
 		(void)k_sem_take(&canceller->sem, K_FOREVER);
 	}
+	z_tsan_acquire(&dwork->work);
 
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_work, cancel_delayable_sync, dwork, sync, pending);
 	return pending;
@@ -1298,6 +1317,7 @@ bool k_work_flush_delayable(struct k_work_delayable *dwork,
 	/* If it's idle release the lock and return immediately. */
 	if (work_busy_get_locked(work) == 0U) {
 		k_spin_unlock(&work_lock, key);
+		z_tsan_acquire(work);
 
 		SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_work, flush_delayable, dwork, sync, false);
 
@@ -1322,6 +1342,7 @@ bool k_work_flush_delayable(struct k_work_delayable *dwork,
 	if (need_flush) {
 		(void)k_sem_take(&flusher->sem, K_FOREVER);
 	}
+	z_tsan_acquire(work);
 
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_work, flush_delayable, dwork, sync, need_flush);
 

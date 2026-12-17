@@ -60,10 +60,13 @@ int arch_swap(unsigned int key)
 	 * to run later, and signal to whomever is allowed to run to
 	 * continue.
 	 */
+	z_tsan_coop_sync_release();
+
 	posix_swap(ready_thread_ptr->thread_idx,
 		this_thread_ptr->thread_idx);
 
 	/* When we continue, _kernel->current points back to this thread */
+	z_tsan_coop_sync_update(_current);
 
 	/* Read the value before unlocking: irq_unlock() can dispatch an ISR
 	 * synchronously, and if that ISR readies a higher-priority thread its
