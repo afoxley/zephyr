@@ -17,6 +17,7 @@
 #include "posix_core.h"
 #include <zephyr/sw_isr_table.h>
 #include "soc.h"
+#include <posix_board_if.h>
 #include <zephyr/tracing/tracing.h>
 #include <zephyr/debug/tsan.h>
 #ifdef Z_TSAN_ACTIVE
@@ -334,6 +335,19 @@ void posix_irq_priority_set(unsigned int irq, unsigned int prio, uint32_t flags)
 	hw_irq_ctrl_prio_set(irq, prio);
 }
 
+#if defined(Z_TSAN_ACTIVE) || defined(CONFIG_NATIVE_SIM_SCHED_PERTURB)
+bool __weak sched_perturb_defer_sw_irq(unsigned int irq)
+{
+	ARG_UNUSED(irq);
+	return false;
+}
+#endif
+
+bool posix_drain_async_irqs(void)
+{
+	return hw_irq_ctrl_drain_async_irqs();
+}
+
 /**
  * Similar to ARM's NVIC_SetPendingIRQ
  * set a pending IRQ from SW
@@ -344,6 +358,19 @@ void posix_irq_priority_set(unsigned int irq, unsigned int prio, uint32_t flags)
  */
 void posix_sw_set_pending_IRQ(unsigned int IRQn)
 {
+#if defined(Z_TSAN_ACTIVE) || defined(CONFIG_NATIVE_SIM_SCHED_PERTURB)
+	if (IRQn < N_IRQS) {
+		z_tsan_release(&irq_vector_table[IRQn].func);
+	}
+	if (IRQn != OFFLOAD_SW_IRQ) {
+		if (hw_irq_ctrl_is_irq_async_pending(IRQn)) {
+			(void)hw_irq_ctrl_drain_async_irqs();
+		}
+		if (sched_perturb_defer_sw_irq(IRQn)) {
+			return;
+		}
+	}
+#endif
 	hw_irq_ctrl_raise_im_from_sw(IRQn);
 }
 

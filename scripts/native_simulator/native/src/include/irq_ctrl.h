@@ -13,6 +13,7 @@
 #ifndef NATIVE_SIMULATOR_NATIVE_SRC_IRQ_CTRL_H
 #define NATIVE_SIMULATOR_NATIVE_SRC_IRQ_CTRL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -35,6 +36,10 @@ int hw_irq_ctrl_is_irq_pending(unsigned int irq);
 void hw_irq_ctrl_clear_irq(unsigned int irq);
 void hw_irq_ctrl_enable_irq(unsigned int irq);
 void hw_irq_ctrl_set_irq(unsigned int irq);
+void hw_irq_ctrl_set_irq_async(unsigned int irq);
+bool hw_irq_ctrl_is_irq_async_pending(unsigned int irq);
+bool hw_irq_ctrl_has_async_irqs(void);
+bool hw_irq_ctrl_drain_async_irqs(void);
 void hw_irq_ctrl_raise_im(unsigned int irq);
 void hw_irq_ctrl_raise_im_from_sw(unsigned int irq);
 

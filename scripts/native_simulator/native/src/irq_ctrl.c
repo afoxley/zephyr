@@ -20,6 +20,8 @@ static uint64_t irq_ctrl_timer = NSI_NEVER;
 
 static uint64_t irq_status;  /* pending interrupts */
 static uint64_t irq_premask; /* interrupts before the mask */
+/* Lock-free pending bitmask for async host-thread or deferred SW IRQs. */
+static uint64_t async_irq_pending;
 
 /*
  * Mask of which interrupts will actually cause the cpu to vector into its
@@ -48,6 +50,9 @@ static void hw_irq_ctrl_init(void)
 {
 	irq_mask = 0U; /* Let's assume all interrupts are disable at boot */
 	irq_premask = 0U;
+	/* Do not zero async_irq_pending here: rely on .bss zero-init so async
+	 * IRQs raised by early .init_array host listener threads are preserved.
+	 */
 	irqs_locked = false;
 	lock_ignore = false;
 
@@ -139,16 +144,32 @@ void hw_irq_ctrl_clear_all_enabled_irqs(void)
 {
 	irq_status  = 0U;
 	irq_premask &= ~irq_mask;
+	__atomic_fetch_and(&async_irq_pending, ~irq_mask, __ATOMIC_RELAXED);
 }
 
 void hw_irq_ctrl_clear_all_irqs(void)
 {
 	irq_status  = 0U;
 	irq_premask = 0U;
+	__atomic_store_n(&async_irq_pending, 0U, __ATOMIC_RELAXED);
 }
 
 void hw_irq_ctrl_disable_irq(unsigned int irq)
 {
+	if (irq < N_IRQS) {
+		uint64_t bit = (uint64_t)1 << irq;
+
+		if ((__atomic_fetch_and(&async_irq_pending, ~bit,
+					__ATOMIC_ACQUIRE) & bit) != 0U) {
+			irq_premask |= bit;
+			if (!irqs_locked && (irq_mask & bit) != 0U &&
+			    currently_running_prio > (int)irq_prio[irq]) {
+				irq_status |= bit;
+				nsif_cpu0_irq_raised_from_sw();
+			}
+		}
+		irq_status &= ~bit;
+	}
 	irq_mask &= ~((uint64_t)1<<irq);
 }
 
@@ -180,6 +201,10 @@ void hw_irq_ctrl_clear_irq(unsigned int irq)
 {
 	irq_status  &= ~((uint64_t)1<<irq);
 	irq_premask &= ~((uint64_t)1<<irq);
+	if (irq < N_IRQS) {
+		__atomic_fetch_and(&async_irq_pending, ~((uint64_t)1 << irq),
+				   __ATOMIC_ACQUIRE);
+	}
 }
 
 
@@ -193,8 +218,15 @@ void hw_irq_ctrl_clear_irq(unsigned int irq)
  */
 void hw_irq_ctrl_enable_irq(unsigned int irq)
 {
-	irq_mask |= ((uint64_t)1<<irq);
-	if (irq_premask & ((uint64_t)1<<irq)) { /* if the interrupt is pending */
+	uint64_t bit = (uint64_t)1 << irq;
+
+	irq_mask |= bit;
+	if (irq < N_IRQS &&
+	    (__atomic_fetch_and(&async_irq_pending, ~bit,
+				__ATOMIC_ACQUIRE) & bit) != 0U) {
+		irq_premask |= bit;
+	}
+	if (irq_premask & bit) { /* if the interrupt is pending */
 		hw_irq_ctrl_raise_im_from_sw(irq);
 	}
 }
@@ -248,6 +280,49 @@ static void irq_raising_from_hw_now(void)
 		lock_ignore = false;
 		nsif_cpu0_irq_raised();
 	}
+}
+
+void hw_irq_ctrl_set_irq_async(unsigned int irq)
+{
+	if (irq < N_IRQS) {
+		__atomic_fetch_or(&async_irq_pending, (uint64_t)1 << irq,
+				  __ATOMIC_RELEASE);
+	}
+}
+
+bool hw_irq_ctrl_is_irq_async_pending(unsigned int irq)
+{
+	if (irq >= N_IRQS) {
+		return false;
+	}
+	return (__atomic_load_n(&async_irq_pending, __ATOMIC_RELAXED) &
+		((uint64_t)1 << irq)) != 0U;
+}
+
+bool hw_irq_ctrl_has_async_irqs(void)
+{
+	return __atomic_load_n(&async_irq_pending, __ATOMIC_RELAXED) != 0U;
+}
+
+bool hw_irq_ctrl_drain_async_irqs(void)
+{
+	uint64_t pending = __atomic_exchange_n(&async_irq_pending, 0U,
+					       __ATOMIC_ACQUIRE);
+
+	if (pending == 0U) {
+		return false;
+	}
+	while (pending != 0U) {
+		int irq_nbr = nsi_find_lsb_set64(pending) - 1;
+
+		pending &= ~((uint64_t)1 << irq_nbr);
+		hw_irq_ctrl_irq_raise_prefix((unsigned int)irq_nbr);
+	}
+	if (hw_irq_ctrl_get_highest_prio_irq() != -1) {
+		nsif_cpu0_irq_raised_from_sw();
+		return true;
+	}
+	return false;
 }
 
 /**

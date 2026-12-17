@@ -8,6 +8,7 @@
 #ifndef BOARDS_POSIX_NATIVE_SIM_IRQ_HANDLER_H
 #define BOARDS_POSIX_NATIVE_SIM_IRQ_HANDLER_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -16,6 +17,7 @@ extern "C" {
 
 void posix_sw_set_pending_IRQ(unsigned int IRQn);
 void posix_sw_clear_pending_IRQ(unsigned int IRQn);
+bool sched_perturb_defer_sw_irq(unsigned int irq);
 
 #ifdef __cplusplus
 }

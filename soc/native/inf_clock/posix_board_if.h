@@ -6,6 +6,7 @@
 #ifndef _POSIX_CORE_BOARD_PROVIDED_IF_H
 #define _POSIX_CORE_BOARD_PROVIDED_IF_H
 
+#include <stdbool.h>
 #include <zephyr/types.h>
 #include <zephyr/toolchain.h>
 
@@ -23,6 +24,7 @@ extern "C" {
 #endif
 
 void posix_irq_handler(void);
+bool posix_drain_async_irqs(void);
 FUNC_NORETURN void posix_exit(int exit_code);
 uint64_t posix_get_hw_cycle(void);
 void posix_cpu_hold(uint32_t usec_to_waste);

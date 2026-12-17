@@ -31,6 +31,7 @@
 
 #include "cmdline.h"
 #include "irq_ctrl.h"
+#include "irq_handler.h"
 #include "posix_core.h"
 
 static bool perturb_enabled;
@@ -128,35 +129,65 @@ static void sched_perturb_add_options(void)
 NATIVE_TASK(sched_perturb_add_options, PRE_BOOT_1, 12);
 NATIVE_TASK(sched_perturb_init, PRE_BOOT_2, 12);
 
-static bool perturb_thread_may_yield(const struct k_thread *cur)
+bool sched_perturb_defer_sw_irq(unsigned int irq)
 {
-	if (cur == NULL || cur == _kernel.cpus[0].idle_thread ||
-	    cur->base.pended_on != NULL ||
-	    (cur->base.thread_state & (_THREAD_DEAD | _THREAD_DUMMY)) != 0U) {
+	if (!perturb_enabled || !posix_is_zephyr_thread || in_perturb ||
+	    posix_in_swap || !posix_is_cpu_running() ||
+	    k_is_in_isr() || k_is_pre_kernel() ||
+	    irq >= N_IRQS || !hw_irq_ctrl_is_irq_enabled(irq) ||
+	    hw_irq_ctrl_get_current_lock() != 0U) {
 		return false;
 	}
+	/* Defer ~50% of non-offload SW-raised IRQs by 1..max_stride basic blocks. */
+	if ((perturb_next_u64() & 1U) == 0U) {
+		return false;
+	}
+	hw_irq_ctrl_set_irq_async(irq);
+	perturb_rearm();
+	return true;
+}
 
-	/*
-	 * Respect Zephyr concurrency legality: cooperative threads (prio < 0)
-	 * and scheduler-locked threads cannot be preempted by thread-to-thread
-	 * k_yield().
-	 */
-	return cur->base.prio >= 0 && cur->base.sched_locked == 0;
+static bool perturb_thread_is_active(const struct k_thread *cur)
+{
+	return cur != NULL && cur != _kernel.cpus[0].idle_thread &&
+	       cur->base.pended_on == NULL &&
+	       (cur->base.thread_state & (_THREAD_DEAD | _THREAD_DUMMY)) == 0U;
 }
 
 static void sched_perturb_trigger(void)
 {
+	struct k_thread *cur;
+
 	in_perturb = 1;
 	if (!posix_is_cpu_running() || k_is_in_isr() || k_is_pre_kernel()) {
 		perturb_rearm();
 	} else if (hw_irq_ctrl_get_current_lock() != 0U) {
 		/* Never preempt while interrupts are locked; retry soon after unlock. */
 		perturb_countdown = 1;
-	} else if (!perturb_thread_may_yield(k_sched_current_thread_query())) {
-		perturb_rearm();
 	} else {
-		perturb_rearm();
-		k_yield();
+		cur = k_sched_current_thread_query();
+		if (!perturb_thread_is_active(cur)) {
+			perturb_rearm();
+		} else if (hw_irq_ctrl_has_async_irqs()) {
+			/*
+			 * Deliver any pending async host-thread or deferred SW IRQs
+			 * right here with zero simulated-time inflation. Real hardware
+			 * interrupts preempt both preemptible and cooperative or
+			 * scheduler-locked threads whenever IRQs are unlocked.
+			 */
+			perturb_rearm();
+			(void)hw_irq_ctrl_drain_async_irqs();
+		} else if (cur->base.prio < 0 || cur->base.sched_locked != 0) {
+			/*
+			 * Respect Zephyr concurrency legality: cooperative threads
+			 * (prio < 0) and scheduler-locked threads cannot be preempted
+			 * by thread-to-thread k_yield().
+			 */
+			perturb_rearm();
+		} else {
+			perturb_rearm();
+			k_yield();
+		}
 	}
 	in_perturb = 0;
 }

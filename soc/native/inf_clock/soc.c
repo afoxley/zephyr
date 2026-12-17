@@ -73,6 +73,11 @@ void posix_interrupt_raised(void)
 }
 
 
+bool __weak posix_drain_async_irqs(void)
+{
+	return false;
+}
+
 /**
  * Normally called from arch_cpu_idle():
  *   the idle loop will call this function to set the CPU to "sleep".
@@ -83,20 +88,31 @@ void posix_interrupt_raised(void)
 void posix_halt_cpu(void)
 {
 	/*
+	 * Deliver any async host-thread or deferred SW IRQs before entering
+	 * idle so they never stall waiting for the next hardware timer event.
+	 */
+	if (posix_drain_async_irqs()) {
+		return;
+	}
+
+	/*
 	 * We set the CPU in the halted state (this blocks this pthread
 	 * until the CPU is awoken again by the HW models)
 	 */
 	nce_halt_cpu(nce_st);
 
 	/* We are awoken, normally that means some interrupt has just come
-	 * => let the "irq handler" check if/what interrupt was raised
-	 * and call the appropriate irq handler.
+	 * => drain any async IRQs that arrived while halted so they are
+	 * latched into irq_status and dispatched in priority order alongside
+	 * the waking hardware IRQ.
 	 *
 	 * Note that, the interrupt handling may trigger a arch_swap() to
 	 * another Zephyr thread. When posix_irq_handler() returns, the Zephyr
 	 * kernel has swapped back to this thread again
 	 */
-	posix_irq_handler();
+	if (!posix_drain_async_irqs()) {
+		posix_irq_handler();
+	}
 
 	/*
 	 * And we go back to whatever Zephyr thread called us.
