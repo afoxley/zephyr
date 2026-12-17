@@ -1,0 +1,28 @@
+common:
+  tags:
+    - debug
+    - tsan
+  platform_allow:
+    - native_sim/native/64
+    - native_sim
+  integration_platforms:
+    - native_sim/native/64
+
+tests:
+  debug.tsan:
+    platform_allow:
+      - native_sim/native/64
+    extra_configs:
+      - CONFIG_TSAN=y
+  debug.tsan.perturbed:
+    platform_allow:
+      - native_sim/native/64
+    extra_args:
+      - EXTRA_CFLAGS=-DTSAN_TEST_PERTURBED=1
+    extra_configs:
+      - CONFIG_TSAN=y
+      - CONFIG_NATIVE_SIM_SCHED_PERTURB=y
+      - CONFIG_NATIVE_EXTRA_CMDLINE_ARGS="--sched_perturb_seed=1"
+  debug.tsan.no_tsan:
+    extra_configs:
+      - CONFIG_TSAN=n
