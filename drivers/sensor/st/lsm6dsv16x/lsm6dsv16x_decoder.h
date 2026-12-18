@@ -25,18 +25,22 @@ struct lsm6dsv16x_decoder_header {
 	uint8_t accel_fs_idx: 3;
 } __attribute__((__packed__));
 
+/* Software RTIO buffer metadata header prepended ahead of raw FIFO bytes. */
 struct lsm6dsv16x_fifo_data {
 	struct lsm6dsv16x_decoder_header header;
 	uint8_t int_status;
 	uint16_t gyro_odr: 4;
 	uint16_t accel_odr: 4;
 	uint16_t fifo_count: 11;
-	uint16_t reserved_1: 5;
+	uint16_t has_prev_hw_ts: 1;
+	uint16_t reserved_1: 4;
 	uint16_t gyro_batch_odr: 4;
 	uint16_t accel_batch_odr: 4;
 	uint16_t temp_batch_odr: 4;
 	uint16_t sflp_batch_odr: 3;
-	uint16_t reserved_2: 1;
+	uint16_t has_timestamp: 1;
+	int8_t freq_fine;
+	uint32_t prev_hw_ts;
 #if defined(CONFIG_LSM6DSV16X_SENSORHUB)
 	uint8_t num_ext_dev;
 	uint8_t shub_ext[LSM6DSV16X_SHUB_MAX_NUM_TARGETS];

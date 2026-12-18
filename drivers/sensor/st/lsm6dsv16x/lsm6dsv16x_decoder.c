@@ -9,6 +9,7 @@
 #include "lsm6dsv16x.h"
 #include "lsm6dsv16x_decoder.h"
 #include <zephyr/dt-bindings/sensor/lsm6dsv16x.h>
+#include <zephyr/sys/byteorder.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(LSM6DSV16X_DECODER, CONFIG_SENSOR_LOG_LEVEL);
@@ -227,9 +228,35 @@ static int lsm6dsv16x_decoder_get_frame_count(const uint8_t *buffer,
 	buffer += sizeof(struct lsm6dsv16x_fifo_data);
 	buffer_end = buffer + LSM6DSV16X_FIFO_SIZE(edata->fifo_count);
 
+	/*
+	 * When hardware timestamps are enabled without a carried-over
+	 * previous batch timestamp, skip words preceding the first
+	 * TIMESTAMP_TAG so get_frame_count() matches decode().
+	 */
+	if (edata->has_timestamp && !edata->has_prev_hw_ts) {
+		for (const uint8_t *p = buffer; p < buffer_end; p += LSM6DSV16X_FIFO_ITEM_LEN) {
+			if ((p[0] >> 3) == LSM6DSV16X_TIMESTAMP_TAG) {
+				buffer = p + LSM6DSV16X_FIFO_ITEM_LEN;
+				break;
+			}
+		}
+	}
+
 	/* count total FIFO word for each tag */
 	while (buffer < buffer_end) {
 		fifo_tag = (buffer[0] >> 3);
+
+		if (fifo_tag == LSM6DSV16X_TIMESTAMP_TAG) {
+			cur_hw_ts = sys_get_le32(&buffer[1]);
+			seen_hw_ts = true;
+			buffer = frame_end;
+			continue;
+		}
+		if (has_hw_ts && !seen_hw_ts) {
+			/* Skip partial BDR cycle words preceding the first timestamp tag. */
+			buffer = frame_end;
+			continue;
+		}
 
 		switch (fifo_tag) {
 		case LSM6DSV16X_XL_NC_TAG:
@@ -330,6 +357,37 @@ static int lsm6dsv16x_decoder_get_frame_count(const uint8_t *buffer,
 }
 
 #ifdef CONFIG_LSM6DSV16X_STREAM
+static inline uint64_t lsm6dsv16x_hw_ts_delta_ns(uint32_t later_ts, uint32_t earlier_ts,
+						 uint64_t ts_lsb_ps)
+{
+	return ((uint64_t)(uint32_t)(later_ts - earlier_ts) * ts_lsb_ps) / 1000ULL;
+}
+
+static bool lsm6dsv16x_compute_frame_hw_ts(uint64_t irq_ts_ns, uint32_t last_hw_ts,
+					   uint32_t cur_hw_ts, uint64_t ts_lsb_ps,
+					   bool *anchor_set, uint32_t *anchor_hw_ts,
+					   uint64_t *base_ts_out, uint32_t *delta_out)
+{
+	if (!*anchor_set) {
+		const uint64_t rem_ns =
+			lsm6dsv16x_hw_ts_delta_ns(last_hw_ts, cur_hw_ts, ts_lsb_ps);
+
+		*anchor_hw_ts = cur_hw_ts;
+		*anchor_set = true;
+		*base_ts_out = (irq_ts_ns > rem_ns) ? (irq_ts_ns - rem_ns) : 0ULL;
+		*delta_out = 0U;
+		return true;
+	}
+
+	const uint64_t delta_ns = lsm6dsv16x_hw_ts_delta_ns(cur_hw_ts, *anchor_hw_ts, ts_lsb_ps);
+
+	if (delta_ns > UINT32_MAX) {
+		return false;
+	}
+	*delta_out = (uint32_t)delta_ns;
+	return true;
+}
+
 static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec chan_spec,
 				  uint32_t *fit, uint16_t max_count, void *data_out)
 {
@@ -361,11 +419,57 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 	buffer_end = buffer + LSM6DSV16X_FIFO_SIZE(edata->fifo_count);
 
 	/*
-	 * Timestamp in header is set when FIFO threshold is reached, so
-	 * set time baseline going back in past according to total number
-	 * of FIFO word for each type.
+	 * Scan for hardware FIFO timestamp words (LSM6DSV16X_TIMESTAMP_TAG = 0x04).
+	 * Per datasheet (INTERNAL_FREQ_FINE, 0x4F), calibrated timestamp frequency is
+	 * 46080 * (1 + 0.0013 * freq_fine) Hz (21701.389 ns/LSB at freq_fine = 0).
 	 */
-	if (SENSOR_CHANNEL_IS_ACCEL(chan_spec.chan_type)) {
+	bool has_hw_ts = false;
+	uint32_t first_hw_ts = 0;
+	uint32_t last_hw_ts = 0;
+	const int64_t freq_denom = 10000LL + 13LL * (int64_t)edata->freq_fine;
+	const uint64_t ts_lsb_ps =
+		(freq_denom > 0)
+			? ((10000000000000000ULL + 23040ULL * (uint64_t)freq_denom) /
+			   (46080ULL * (uint64_t)freq_denom))
+			: 21701389ULL;
+
+	if (edata->has_timestamp) {
+		for (const uint8_t *p = buffer; p < buffer_end; p += LSM6DSV16X_FIFO_ITEM_LEN) {
+			if ((p[0] >> 3) == LSM6DSV16X_TIMESTAMP_TAG) {
+				uint32_t hw_ts = sys_get_le32(&p[1]);
+
+				if (!has_hw_ts) {
+					first_hw_ts = hw_ts;
+					has_hw_ts = true;
+				}
+				last_hw_ts = hw_ts;
+			}
+		}
+		if (!has_hw_ts && edata->has_prev_hw_ts) {
+			first_hw_ts = edata->prev_hw_ts;
+			last_hw_ts = edata->prev_hw_ts;
+			has_hw_ts = true;
+		}
+	}
+	bool seen_hw_ts = edata->has_timestamp && edata->has_prev_hw_ts;
+	uint32_t cur_hw_ts = seen_hw_ts ? edata->prev_hw_ts : first_hw_ts;
+	bool anchor_set = false;
+	uint32_t anchor_hw_ts = cur_hw_ts;
+
+	/*
+	 * When hardware timestamps are present, base_timestamp_ns is anchored to
+	 * the first frame emitted in this decode() call so timestamp_delta never
+	 * overflows uint32_t on multi-second low-rate batches.
+	 */
+	if (has_hw_ts) {
+		const uint64_t span_ns =
+			lsm6dsv16x_hw_ts_delta_ns(last_hw_ts, first_hw_ts, ts_lsb_ps);
+
+		((struct sensor_data_header *)data_out)->base_timestamp_ns =
+			(edata->header.timestamp > span_ns)
+				? (edata->header.timestamp - span_ns)
+				: 0ULL;
+	} else if (SENSOR_CHANNEL_IS_ACCEL(chan_spec.chan_type)) {
 		((struct sensor_data_header *)data_out)->base_timestamp_ns =
 			edata->header.timestamp -
 			(tot_chan_fifo_words - 1) * accel_period_ns[edata->accel_batch_odr];
@@ -404,6 +508,18 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 
 		fifo_tag = (buffer[0] >> 3);
 
+		if (fifo_tag == LSM6DSV16X_TIMESTAMP_TAG) {
+			cur_hw_ts = sys_get_le32(&buffer[1]);
+			seen_hw_ts = true;
+			buffer = frame_end;
+			continue;
+		}
+		if (has_hw_ts && !seen_hw_ts) {
+			/* Skip partial BDR cycle words preceding the first timestamp tag. */
+			buffer = frame_end;
+			continue;
+		}
+
 		switch (fifo_tag) {
 		case LSM6DSV16X_XL_NC_TAG: {
 			struct sensor_three_axis_data *out = data_out;
@@ -422,8 +538,18 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 				continue;
 			}
 
-			out->readings[count].timestamp_delta =
-				(xl_count - 1) * accel_period_ns[edata->accel_batch_odr];
+			if (has_hw_ts) {
+				if (!lsm6dsv16x_compute_frame_hw_ts(
+					    edata->header.timestamp, last_hw_ts, cur_hw_ts,
+					    ts_lsb_ps, &anchor_set, &anchor_hw_ts,
+					    &out->header.base_timestamp_ns,
+					    &out->readings[count].timestamp_delta)) {
+					return count;
+				}
+			} else {
+				out->readings[count].timestamp_delta =
+					(xl_count - 1) * accel_period_ns[edata->accel_batch_odr];
+			}
 
 			x = *(int16_t *)&buffer[1];
 			y = *(int16_t *)&buffer[3];
@@ -453,8 +579,18 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 				continue;
 			}
 
-			out->readings[count].timestamp_delta =
-				(gy_count - 1) * gyro_period_ns[edata->gyro_batch_odr];
+			if (has_hw_ts) {
+				if (!lsm6dsv16x_compute_frame_hw_ts(
+					    edata->header.timestamp, last_hw_ts, cur_hw_ts,
+					    ts_lsb_ps, &anchor_set, &anchor_hw_ts,
+					    &out->header.base_timestamp_ns,
+					    &out->readings[count].timestamp_delta)) {
+					return count;
+				}
+			} else {
+				out->readings[count].timestamp_delta =
+					(gy_count - 1) * gyro_period_ns[edata->gyro_batch_odr];
+			}
 
 			x = *(int16_t *)&buffer[1];
 			y = *(int16_t *)&buffer[3];
@@ -485,8 +621,18 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 				continue;
 			}
 
-			out->readings[count].timestamp_delta =
-				(temp_count - 1) * temp_period_ns[edata->temp_batch_odr];
+			if (has_hw_ts) {
+				if (!lsm6dsv16x_compute_frame_hw_ts(
+					    edata->header.timestamp, last_hw_ts, cur_hw_ts,
+					    ts_lsb_ps, &anchor_set, &anchor_hw_ts,
+					    &out->header.base_timestamp_ns,
+					    &out->readings[count].timestamp_delta)) {
+					return count;
+				}
+			} else {
+				out->readings[count].timestamp_delta =
+					(temp_count - 1) * temp_period_ns[edata->temp_batch_odr];
+			}
 
 			t = *(int16_t *)&buffer[1];
 			t_uC = SENSOR_TEMP_UCELSIUS(t);
@@ -514,8 +660,19 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 				continue;
 			}
 
-			out->readings[count].timestamp_delta =
-				(game_rot_count - 1) * sflp_period_ns[edata->sflp_batch_odr];
+			if (has_hw_ts) {
+				if (!lsm6dsv16x_compute_frame_hw_ts(
+					    edata->header.timestamp, last_hw_ts, cur_hw_ts,
+					    ts_lsb_ps, &anchor_set, &anchor_hw_ts,
+					    &out->header.base_timestamp_ns,
+					    &out->readings[count].timestamp_delta)) {
+					return count;
+				}
+			} else {
+				out->readings[count].timestamp_delta =
+					(game_rot_count - 1) *
+					sflp_period_ns[edata->sflp_batch_odr];
+			}
 
 			x.i = lsm6dsv16x_from_f16_to_f32(buffer[1] | (buffer[2] << 8));
 			y.i = lsm6dsv16x_from_f16_to_f32(buffer[3] | (buffer[4] << 8));
@@ -571,8 +728,18 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 				continue;
 			}
 
-			out->readings[count].timestamp_delta =
-				(gbias_count - 1) * sflp_period_ns[edata->sflp_batch_odr];
+			if (has_hw_ts) {
+				if (!lsm6dsv16x_compute_frame_hw_ts(
+					    edata->header.timestamp, last_hw_ts, cur_hw_ts,
+					    ts_lsb_ps, &anchor_set, &anchor_hw_ts,
+					    &out->header.base_timestamp_ns,
+					    &out->readings[count].timestamp_delta)) {
+					return count;
+				}
+			} else {
+				out->readings[count].timestamp_delta =
+					(gbias_count - 1) * sflp_period_ns[edata->sflp_batch_odr];
+			}
 
 			x = buffer[1] | (buffer[2] << 8);
 			y = buffer[3] | (buffer[4] << 8);
@@ -602,8 +769,18 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 				continue;
 			}
 
-			out->readings[count].timestamp_delta =
-				(gravity_count - 1) * sflp_period_ns[edata->sflp_batch_odr];
+			if (has_hw_ts) {
+				if (!lsm6dsv16x_compute_frame_hw_ts(
+					    edata->header.timestamp, last_hw_ts, cur_hw_ts,
+					    ts_lsb_ps, &anchor_set, &anchor_hw_ts,
+					    &out->header.base_timestamp_ns,
+					    &out->readings[count].timestamp_delta)) {
+					return count;
+				}
+			} else {
+				out->readings[count].timestamp_delta =
+					(gravity_count - 1) * sflp_period_ns[edata->sflp_batch_odr];
+			}
 
 			x = lsm6dsv16x_from_sflp_to_mg(buffer[1] | (buffer[2] << 8));
 			y = lsm6dsv16x_from_sflp_to_mg(buffer[3] | (buffer[4] << 8));
@@ -646,8 +823,18 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 				const int32_t scale = magn_scaler;
 
 				magn_count++;
-				out->readings[count].timestamp_delta =
-					(magn_count - 1) * magn_period_ns;
+				if (has_hw_ts) {
+					if (!lsm6dsv16x_compute_frame_hw_ts(
+						    edata->header.timestamp, last_hw_ts, cur_hw_ts,
+						    ts_lsb_ps, &anchor_set, &anchor_hw_ts,
+						    &out->header.base_timestamp_ns,
+						    &out->readings[count].timestamp_delta)) {
+						return count;
+					}
+				} else {
+					out->readings[count].timestamp_delta =
+						(magn_count - 1) * magn_period_ns;
+				}
 
 				x = *(const int16_t *)&buffer[1];
 				y = *(const int16_t *)&buffer[3];
@@ -666,8 +853,18 @@ static int lsm6dsv16x_decode_fifo(const uint8_t *buffer, struct sensor_chan_spec
 				int64_t p_mPa;
 
 				baro_count++;
-				out->readings[count].timestamp_delta =
-					(baro_count - 1) * baro_period_ns;
+				if (has_hw_ts) {
+					if (!lsm6dsv16x_compute_frame_hw_ts(
+						    edata->header.timestamp, last_hw_ts, cur_hw_ts,
+						    ts_lsb_ps, &anchor_set, &anchor_hw_ts,
+						    &out->header.base_timestamp_ns,
+						    &out->readings[count].timestamp_delta)) {
+						return count;
+					}
+				} else {
+					out->readings[count].timestamp_delta =
+						(baro_count - 1) * baro_period_ns;
+				}
 
 				baro = (int32_t)(buffer[3] << 16) | (buffer[2] << 8) | buffer[1];
 

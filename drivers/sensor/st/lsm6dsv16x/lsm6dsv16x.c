@@ -1523,6 +1523,7 @@ static int lsm6dsv16x_init_chip(const struct device *dev)
 	 * It can be changed dynamically later on.
 	 */
 	lsm6dsv16x->fifo_watermark = cfg->fifo_wtm;
+	(void)lsm6dsv16x_odr_cal_reg_get(ctx, &lsm6dsv16x->freq_fine);
 #endif
 
 #if LSM6DSVXXX_ANY_INST_ON_BUS_STATUS_OKAY(i3c)

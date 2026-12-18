@@ -12,6 +12,7 @@
 #include "lsm6dsv16x_decoder.h"
 #include <zephyr/rtio/work.h>
 #include <zephyr/drivers/sensor_clock.h>
+#include <zephyr/sys/byteorder.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(LSM6DSV16X_RTIO);
@@ -138,11 +139,13 @@ static void lsm6dsv16x_compute_dynamic_fifo_cfg(
 	uint32_t fast_words = 0U;
 
 	if (max_hz > 0U) {
+		/* Include 1 timestamp word batched on every max_hz BDR cycle. */
 		fast_words = (xl_hz == max_hz ? 1U : 0U) + (gy_hz == max_hz ? 1U : 0U) +
-			     (temp_hz == max_hz ? 1U : 0U);
+			     (temp_hz == max_hz ? 1U : 0U) + 1U;
 	}
 	uint32_t min_words = MAX(fast_words, 1U);
-	uint32_t total_wps = xl_hz + gy_hz + temp_hz;
+	/* Total FIFO words/sec = xl + gy + temp + 1 timestamp per max_hz BDR cycle */
+	uint32_t total_wps = xl_hz + gy_hz + temp_hz + max_hz;
 	uint64_t wtm_words = min_words;
 
 	if (data->batch_duration_ms > 0U) {
@@ -176,6 +179,7 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 	lsm6dsv16x_fifo_xl_batch_t xl_batch = LSM6DSVXXX_DT_XL_NOT_BATCHED;
 	lsm6dsv16x_fifo_gy_batch_t gy_batch = LSM6DSVXXX_DT_GY_NOT_BATCHED;
 	lsm6dsv16x_fifo_temp_batch_t temp_batch = LSM6DSVXXX_DT_TEMP_NOT_BATCHED;
+	lsm6dsv16x_fifo_timestamp_batch_t ts_batch = LSM6DSV16X_TMSTMP_NOT_BATCHED;
 	lsm6dsv16x_fifo_mode_t fifo_mode = LSM6DSV16X_BYPASS_MODE;
 	lsm6dsv16x_sflp_data_rate_t sflp_odr = LSM6DSV16X_SFLP_120Hz;
 	lsm6dsv16x_fifo_sflp_raw_t sflp_fifo = { 0 };
@@ -196,6 +200,7 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 
 		lsm6dsv16x_compute_dynamic_fifo_cfg(dev, &xl_batch, &gy_batch, &temp_batch,
 						    &fifo_wtm);
+		ts_batch = LSM6DSV16X_TMSTMP_DEC_1;
 		fifo_mode = LSM6DSV16X_STREAM_MODE;
 
 		if (config->sflp_fifo_en & LSM6DSVXXX_DT_SFLP_FIFO_GAME_ROTATION) {
@@ -218,6 +223,12 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 	 * stored in FIFO) to fifo_wtm words.
 	 */
 	lsm6dsv16x_fifo_watermark_set(ctx, fifo_wtm);
+
+	/* Enable/disable hardware FIFO timestamps */
+	lsm6dsv16x_timestamp_set(ctx, (ts_batch != LSM6DSV16X_TMSTMP_NOT_BATCHED)
+					       ? PROPERTY_ENABLE
+					       : PROPERTY_DISABLE);
+	lsm6dsv16x_fifo_timestamp_batch_set(ctx, ts_batch);
 
 	/* Set FIFO batch rates */
 	lsm6dsv16x_fifo_xl_batch_set(ctx, xl_batch);
@@ -298,6 +309,8 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 	/* Turn the FIFO on last */
 	lsm6dsv16x_fifo_mode_set(ctx, fifo_mode);
 	lsm6dsv16x->applied_fifo_gen = target_gen;
+	lsm6dsv16x->has_last_hw_ts = false;
+	lsm6dsv16x->last_hw_ts = 0;
 
 	/* Set pin interrupt (fifo_th could be on or off), preserving already routed sources */
 	if ((config->drdy_pin == 1) || (ON_I3C_BUS(config) && (!I3C_INT_PIN(config)))) {
@@ -394,6 +407,26 @@ static void lsm6dsv16x_complete_op_cb(struct rtio *r, const struct rtio_sqe *sqe
 	/*
 	 * Mark operation completed
 	 */
+	if (lsm6dsv16x->active_fifo_buf != NULL && lsm6dsv16x->active_fifo_count > 0U) {
+		if (result < 0) {
+			lsm6dsv16x->has_last_hw_ts = false;
+		} else {
+			for (int32_t i = (int32_t)lsm6dsv16x->active_fifo_count - 1; i >= 0; --i) {
+				const uint8_t *p =
+					lsm6dsv16x->active_fifo_buf +
+					LSM6DSV16X_FIFO_SIZE((uint32_t)i);
+
+				if ((p[0] >> 3) == LSM6DSV16X_TIMESTAMP_TAG) {
+					lsm6dsv16x->last_hw_ts = sys_get_le32(&p[1]);
+					lsm6dsv16x->has_last_hw_ts = true;
+					break;
+				}
+			}
+		}
+	}
+	lsm6dsv16x->active_fifo_buf = NULL;
+	lsm6dsv16x->active_fifo_count = 0U;
+
 	lsm6dsv16x_stream_end_check(lsm6dsv16x, sqe->userdata);
 	rtio_iodev_sqe_ok(sqe->userdata, 0);
 	lsm6dsv16x->streaming_sqe = NULL;
@@ -474,6 +507,7 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 
 	/* Bail/cancel attempt to read sensor on any error */
 	if (res != 0) {
+		lsm6dsv16x->has_last_hw_ts = false;
 		rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, res);
 		lsm6dsv16x->streaming_sqe = NULL;
 		return;
@@ -499,6 +533,7 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 		/* Clear streaming_sqe since we're done with the call */
 		if (rtio_sqe_rx_buf(lsm6dsv16x->streaming_sqe, sizeof(struct lsm6dsv16x_fifo_data),
 				    sizeof(struct lsm6dsv16x_fifo_data), &buf, &buf_len) != 0) {
+			lsm6dsv16x->has_last_hw_ts = false;
 			rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, -ENOMEM);
 			lsm6dsv16x->streaming_sqe = NULL;
 			if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
@@ -524,6 +559,7 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 		}
 
 		if (data_opt == SENSOR_STREAM_DATA_DROP) {
+			lsm6dsv16x->has_last_hw_ts = false;
 
 			/*
 			 * Flush the FIFO by setting the mode to LSM6DSV16X_BYPASS_MODE
@@ -533,20 +569,38 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 			 *   lsm6dsv16x_fifo_mode_set(ctx, LSM6DSV16X_BYPASS_MODE);
 			 */
 			struct rtio_sqe *write_fifo_mode = rtio_sqe_acquire(rtio);
-			uint8_t lsm6dsv16x_fifo_mode_set[] = {
-				LSM6DSV16X_FIFO_CTRL4,
-				LSM6DSV16X_BYPASS_MODE,
-			};
 
-			write_fifo_mode->flags |= RTIO_SQE_NO_RESPONSE;
-			rtio_sqe_prep_tiny_write(write_fifo_mode, iodev,
-						 RTIO_PRIO_NORM, lsm6dsv16x_fifo_mode_set,
-						 ARRAY_SIZE(lsm6dsv16x_fifo_mode_set), NULL);
+			if (write_fifo_mode != NULL) {
+				uint8_t lsm6dsv16x_fifo_mode_set[] = {
+					LSM6DSV16X_FIFO_CTRL4,
+					LSM6DSV16X_BYPASS_MODE,
+				};
 
-			rtio_submit(rtio, 0);
+				rtio_sqe_prep_tiny_write(write_fifo_mode, iodev,
+							 RTIO_PRIO_NORM, lsm6dsv16x_fifo_mode_set,
+							 ARRAY_SIZE(lsm6dsv16x_fifo_mode_set),
+							 NULL);
+				write_fifo_mode->flags |= RTIO_SQE_NO_RESPONSE;
+
+				rtio_submit(rtio, 0);
+			}
 		}
 
 		return;
+	}
+
+	/*
+	 * When FIFO_STATUS1/2 was read asynchronously over the bus (not carried
+	 * in an I3C IBI payload), sample the host clock at FIFO_STATUS read
+	 * completion so the header timestamp aligns with the newest FIFO
+	 * timestamp word instead of the earlier IRQ arrival time.
+	 */
+	if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
+		uint64_t cycles;
+
+		if (sensor_clock_get_cycles(&cycles) == 0) {
+			lsm6dsv16x->timestamp = sensor_clock_cycles_to_ns(cycles);
+		}
 	}
 
 	uint8_t *buf, *read_buf;
@@ -556,12 +610,22 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 
 	if (rtio_sqe_rx_buf(lsm6dsv16x->streaming_sqe, req_len, req_len, &buf, &buf_len) != 0) {
 		LOG_ERR("Failed to get buffer");
+		lsm6dsv16x->has_last_hw_ts = false;
 		rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, -ENOMEM);
 		lsm6dsv16x->streaming_sqe = NULL;
 		if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
 			gpio_pin_interrupt_configure_dt(irq_gpio, GPIO_INT_EDGE_TO_ACTIVE);
 		}
 		return;
+	}
+
+	/*
+	 * FIFO_STATUS2 bit 6 (fifo_ovr_ia) and bit 3 (fifo_ovr_latched) indicate
+	 * that unread words were overwritten in STREAM_MODE, breaking continuity
+	 * with the previous batch's hardware timestamp.
+	 */
+	if ((lsm6dsv16x->fifo_status[1] & 0x48U) != 0U) {
+		lsm6dsv16x->has_last_hw_ts = false;
 	}
 
 	/* clang-format off */
@@ -574,12 +638,16 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 			.timestamp = lsm6dsv16x->timestamp,
 		},
 		.fifo_count = fifo_count,
+		.has_prev_hw_ts = lsm6dsv16x->has_last_hw_ts ? 1U : 0U,
 		.accel_batch_odr = lsm6dsv16x->accel_batch_odr,
 		.gyro_batch_odr = lsm6dsv16x->gyro_batch_odr,
 #if defined(CONFIG_LSM6DSV16X_ENABLE_TEMP)
 		.temp_batch_odr = lsm6dsv16x->temp_batch_odr,
 #endif
 		.sflp_batch_odr = lsm6dsv16x->sflp_batch_odr,
+		.has_timestamp = 1,
+		.freq_fine = lsm6dsv16x->freq_fine,
+		.prev_hw_ts = lsm6dsv16x->last_hw_ts,
 	};
 	/* clang-format on */
 
@@ -590,6 +658,8 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 
 	memcpy(buf, &hdr, sizeof(hdr));
 	read_buf = buf + sizeof(hdr);
+	lsm6dsv16x->active_fifo_buf = read_buf;
+	lsm6dsv16x->active_fifo_count = fifo_count;
 
 	uint8_t reg_addr = lsm6dsv16x_bus_reg(lsm6dsv16x->bus_type, LSM6DSV16X_FIFO_DATA_OUT_TAG);
 	struct rtio_regs fifo_regs;
@@ -663,6 +733,7 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 
 	/* Bail/cancel attempt to read sensor on any error */
 	if (res != 0) {
+		lsm6dsv16x->has_last_hw_ts = false;
 		rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, res);
 		lsm6dsv16x->streaming_sqe = NULL;
 		return;
@@ -741,6 +812,8 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 
 		memcpy(buf, &hdr, sizeof(hdr));
 		read_buf = (uint8_t *)&((struct lsm6dsv16x_rtio_data *)buf)->acc[0];
+		lsm6dsv16x->active_fifo_buf = NULL;
+		lsm6dsv16x->active_fifo_count = 0U;
 
 		uint8_t reg_addr = lsm6dsv16x_bus_reg(lsm6dsv16x->bus_type, LSM6DSV16X_OUTX_L_A);
 		struct rtio_regs fifo_regs;

@@ -186,6 +186,11 @@ struct lsm6dsv16x_data {
 	int32_t gbias_y_udps;
 	int32_t gbias_z_udps;
 	uint32_t batch_duration_ms;
+	int8_t freq_fine;
+	uint32_t last_hw_ts;
+	bool has_last_hw_ts;
+	const uint8_t *active_fifo_buf;
+	uint16_t active_fifo_count;
 	atomic_t fifo_config_gen;
 	atomic_val_t applied_fifo_gen;
 #endif
