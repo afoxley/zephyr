@@ -219,7 +219,7 @@ struct pm_device_base {
 	pm_device_action_cb_t action_cb;
 #if defined(CONFIG_PM_DEVICE_RUNTIME) || defined(__DOXYGEN__)
 	/** Device usage count */
-	uint32_t usage;
+	atomic_t usage;
 #endif /* CONFIG_PM_DEVICE_RUNTIME */
 #ifdef CONFIG_PM_DEVICE_POWER_DOMAIN
 	/** Power Domain it belongs */

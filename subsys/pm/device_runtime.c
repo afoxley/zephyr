@@ -46,7 +46,7 @@ static void runtime_usecount_inc(struct pm_device *pm)
 	__ASSERT_NO_MSG(pm != NULL);
 
 	K_SPINLOCK(&lock) {
-		pm->base.usage++;
+		atomic_inc(&pm->base.usage);
 	}
 }
 
@@ -56,7 +56,7 @@ static void runtime_usecount_dec(struct pm_device *pm)
 	__ASSERT_NO_MSG(pm != NULL);
 
 	K_SPINLOCK(&lock) {
-		pm->base.usage--;
+		atomic_dec(&pm->base.usage);
 	}
 }
 
@@ -75,8 +75,8 @@ static bool runtime_usage_put_fast(struct pm_device *pm)
 	__ASSERT_NO_MSG(pm != NULL);
 
 	K_SPINLOCK(&lock) {
-		if (pm->base.usage > 1U) {
-			pm->base.usage--;
+		if (atomic_get(&pm->base.usage) > 1) {
+			atomic_dec(&pm->base.usage);
 			released = true;
 		}
 	}
@@ -105,11 +105,11 @@ static int runtime_usage_put(struct pm_device *pm)
 		 "pm lock not owned");
 
 	K_SPINLOCK(&lock) {
-		if (pm->base.usage == 0U) {
+		if (atomic_get(&pm->base.usage) == 0) {
 			ret = -EALREADY;
 		} else {
-			pm->base.usage--;
-			ret = (pm->base.usage == 0U) ? 1 : 0;
+			atomic_dec(&pm->base.usage);
+			ret = (atomic_get(&pm->base.usage) == 0) ? 1 : 0;
 		}
 	}
 
@@ -215,7 +215,7 @@ static void runtime_suspend_work(struct k_work *work)
 		pm->base.state = PM_DEVICE_STATE_ACTIVE;
 	} else {
 		pm->base.state = PM_DEVICE_STATE_SUSPENDED;
-		release_domain = (pm->base.usage == 0U) &&
+		release_domain = (atomic_get(&pm->base.usage) == 0) &&
 				 atomic_test_bit(&pm->base.flags, PM_DEVICE_FLAG_PD_CLAIMED);
 	}
 	k_event_set(&pm->event, BIT(pm->base.state));
@@ -241,7 +241,7 @@ static int get_sync_locked(const struct device *dev)
 	struct pm_device_isr *pm = dev->pm_isr;
 	uint32_t flags = pm->base.flags;
 
-	if (pm->base.usage == 0) {
+	if (atomic_get(&pm->base.usage) == 0) {
 		if ((flags & BIT(PM_DEVICE_FLAG_PD_CLAIMED)) == 0) {
 			const struct device *domain = PM_DOMAIN(&pm->base);
 
@@ -272,7 +272,7 @@ static int get_sync_locked(const struct device *dev)
 		ret = 0;
 	}
 
-	pm->base.usage++;
+	atomic_inc(&pm->base.usage);
 
 	return ret;
 }
@@ -309,8 +309,9 @@ int pm_device_runtime_get(const struct device *dev)
 
 		K_SPINLOCK(&lock) {
 			/* If we are not the first user and device is active, return. */
-			if ((pm->base.usage > 0U) && (pm->base.state == PM_DEVICE_STATE_ACTIVE)) {
-				pm->base.usage++;
+			if ((atomic_get(&pm->base.usage) > 0) &&
+			    (pm->base.state == PM_DEVICE_STATE_ACTIVE)) {
+				atomic_inc(&pm->base.usage);
 				early_exit = true;
 			}
 		}
@@ -383,14 +384,14 @@ int pm_device_runtime_get(const struct device *dev)
 	}
 #endif /* CONFIG_PM_DEVICE_RUNTIME_ASYNC */
 
-	if ((pm->base.usage > 1U) && (pm->base.state == PM_DEVICE_STATE_ACTIVE)) {
+	if ((atomic_get(&pm->base.usage) > 1) && (pm->base.state == PM_DEVICE_STATE_ACTIVE)) {
 		goto unlock;
 	}
 
 	ret = pm->base.action_cb(pm->dev, PM_DEVICE_ACTION_RESUME);
 	if (ret < 0) {
 		runtime_usecount_dec(pm);
-		if ((pm->base.usage == 0U) && (domain != NULL)) {
+		if ((atomic_get(&pm->base.usage) == 0) && (domain != NULL)) {
 			(void)pm_device_runtime_put(domain);
 			atomic_clear_bit(&dev->pm_base->flags, PM_DEVICE_FLAG_PD_CLAIMED);
 		}
@@ -417,15 +418,15 @@ static int put_sync_locked(const struct device *dev)
 	struct pm_device_isr *pm = dev->pm_isr;
 	uint32_t flags = pm->base.flags;
 
-	if (pm->base.usage == 0U) {
+	if (atomic_get(&pm->base.usage) == 0) {
 		return -EALREADY;
 	}
 
-	pm->base.usage--;
-	if (pm->base.usage == 0U) {
+	atomic_dec(&pm->base.usage);
+	if (atomic_get(&pm->base.usage) == 0) {
 		ret = pm->base.action_cb(dev, PM_DEVICE_ACTION_SUSPEND);
 		if (ret < 0) {
-			pm->base.usage++;
+			atomic_inc(&pm->base.usage);
 			return ret;
 		}
 		pm->base.state = PM_DEVICE_STATE_SUSPENDED;
@@ -546,8 +547,8 @@ static int runtime_enable_sync(const struct device *dev)
 		ret = 0;
 	}
 
+	atomic_set(&pm->base.usage, 0);
 	pm->base.flags |= BIT(PM_DEVICE_FLAG_RUNTIME_ENABLED);
-	pm->base.usage = 0U;
 unlock:
 	k_spin_unlock(&pm->lock, k);
 	return ret;
@@ -599,7 +600,7 @@ int pm_device_runtime_enable(const struct device *dev)
 		pm->base.state = PM_DEVICE_STATE_SUSPENDED;
 	}
 
-	pm->base.usage = 0U;
+	atomic_set(&pm->base.usage, 0);
 
 	atomic_set_bit(&pm->base.flags, PM_DEVICE_FLAG_RUNTIME_ENABLED);
 
@@ -719,7 +720,7 @@ int pm_device_runtime_usage(const struct device *dev)
 		return -ENOTSUP;
 	}
 
-	return dev->pm_base->usage;
+	return (int)atomic_get(&dev->pm_base->usage);
 }
 
 #ifdef CONFIG_PM_DEVICE_RUNTIME_ASYNC
