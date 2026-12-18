@@ -185,6 +185,9 @@ struct lsm6dsv16x_data {
 	int32_t gbias_x_udps;
 	int32_t gbias_y_udps;
 	int32_t gbias_z_udps;
+	uint32_t batch_duration_ms;
+	atomic_t fifo_config_gen;
+	atomic_val_t applied_fifo_gen;
 #endif
 
 #ifdef CONFIG_LSM6DSV16X_TRIGGER
@@ -222,6 +225,8 @@ static inline uint8_t lsm6dsv16x_bus_reg(rtio_bus_type bus, uint8_t addr)
 #define LSM6DSV16X_FIFO_ITEM_LEN 7
 #define LSM6DSV16X_FIFO_SIZE(x) (x * LSM6DSV16X_FIFO_ITEM_LEN)
 #endif
+
+extern const float lsm6dsv16x_odr_map[3][13];
 
 int lsm6dsv16x_accel_set_odr_raw(const struct device *dev, uint8_t odr);
 int lsm6dsv16x_gyro_set_odr_raw(const struct device *dev, uint8_t odr);

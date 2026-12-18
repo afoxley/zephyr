@@ -31,7 +31,7 @@ LOG_MODULE_REGISTER(LSM6DSV16X, CONFIG_SENSOR_LOG_LEVEL);
  * values taken from lsm6dsv16x_data_rate_t in hal/st module. The mode/accuracy
  * should be selected through accel-odr property in DT
  */
-static const float lsm6dsv16x_odr_map[3][13] = {
+const float lsm6dsv16x_odr_map[3][13] = {
 			/* High Accuracy off */
 			{0.0f, 1.875f, 7.5f, 15.0f, 30.0f, 60.0f,
 			 120.0f, 240.0f, 480.0f, 960.0f, 1920.0f,
@@ -167,6 +167,9 @@ int lsm6dsv16x_accel_set_odr_raw(const struct device *dev, uint8_t odr)
 	}
 
 	data->accel_freq = odr;
+#ifdef CONFIG_LSM6DSV16X_STREAM
+	atomic_inc(&data->fifo_config_gen);
+#endif
 
 	return 0;
 }
@@ -196,6 +199,9 @@ int lsm6dsv16x_gyro_set_odr_raw(const struct device *dev, uint8_t odr)
 	}
 
 	data->gyro_freq = odr;
+#ifdef CONFIG_LSM6DSV16X_STREAM
+	atomic_inc(&data->fifo_config_gen);
+#endif
 	return 0;
 }
 
@@ -532,6 +538,15 @@ static int lsm6dsv16x_config(const struct device *dev,
 		}
 
 		lsm6dsv16x->fifo_watermark = val->val1;
+		atomic_inc(&lsm6dsv16x->fifo_config_gen);
+		break;
+	case SENSOR_ATTR_BATCH_DURATION:
+		if (val->val1 < 0) {
+			return -EINVAL;
+		}
+		lsm6dsv16x->batch_duration_ms =
+			(val->val1 > 0) ? k_ticks_to_ms_ceil32((uint32_t)val->val1) : 0U;
+		atomic_inc(&lsm6dsv16x->fifo_config_gen);
 		break;
 #endif
 	default:

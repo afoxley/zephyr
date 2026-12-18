@@ -77,6 +77,94 @@ int lsm6dsv16x_gbias_get_config(const struct device *dev, enum sensor_channel ch
 	return 0;
 }
 
+/*
+ * FIFO_CTRL1.WTM is an 8-bit watermark field (0..255 words), matching
+ * lsm6dsv16x_fifo_watermark_set(uint8_t).
+ */
+#define LSM6DSV16X_MAX_FIFO_WATERMARK UINT8_MAX
+
+static uint32_t lsm6dsv16x_odr_to_hz(uint8_t odr)
+{
+	uint8_t mode = odr >> 4;
+	uint8_t idx = odr & 0x0fU;
+
+	if (mode >= ARRAY_SIZE(lsm6dsv16x_odr_map) ||
+	    idx >= ARRAY_SIZE(lsm6dsv16x_odr_map[0])) {
+		return 0U;
+	}
+	return (uint32_t)(lsm6dsv16x_odr_map[mode][idx] + 0.5f);
+}
+
+static void lsm6dsv16x_compute_dynamic_fifo_cfg(
+	const struct device *dev,
+	lsm6dsv16x_fifo_xl_batch_t *xl_batch,
+	lsm6dsv16x_fifo_gy_batch_t *gy_batch,
+	lsm6dsv16x_fifo_temp_batch_t *temp_batch,
+	uint8_t *fifo_wtm)
+{
+	const struct lsm6dsv16x_config *config = dev->config;
+	struct lsm6dsv16x_data *data = dev->data;
+	uint8_t xl_odr = data->accel_freq;
+	uint8_t gy_odr = data->gyro_freq;
+	uint8_t xl_idx = xl_odr & 0x0fU;
+	uint8_t gy_idx = gy_odr & 0x0fU;
+
+	if (xl_idx == 0U && gy_idx == 0U) {
+		*xl_batch = config->accel_batch;
+		*gy_batch = config->gyro_batch;
+		*temp_batch = config->temp_batch;
+		*fifo_wtm = (data->fifo_watermark > 0U) ? data->fifo_watermark : 1U;
+		return;
+	}
+
+	*xl_batch = (xl_idx <= LSM6DSV16X_XL_BATCHED_AT_7680Hz)
+			    ? (lsm6dsv16x_fifo_xl_batch_t)xl_idx
+			    : LSM6DSV16X_XL_NOT_BATCHED;
+	*gy_batch = (gy_idx <= LSM6DSV16X_GY_BATCHED_AT_7680Hz)
+			    ? (lsm6dsv16x_fifo_gy_batch_t)gy_idx
+			    : LSM6DSV16X_GY_NOT_BATCHED;
+	*temp_batch = config->temp_batch;
+
+	uint32_t xl_hz = lsm6dsv16x_odr_to_hz(xl_odr);
+	uint32_t gy_hz = lsm6dsv16x_odr_to_hz(gy_odr);
+	uint32_t temp_hz = (*temp_batch == LSM6DSV16X_TEMP_BATCHED_AT_60Hz)
+				   ? 60U
+				   : ((*temp_batch == LSM6DSV16X_TEMP_BATCHED_AT_15Hz)
+					      ? 15U
+					      : ((*temp_batch == LSM6DSV16X_TEMP_BATCHED_AT_1Hz875)
+							 ? 2U
+							 : 0U));
+	uint32_t max_hz = MAX(MAX(xl_hz, gy_hz), temp_hz);
+	uint32_t fast_words = 0U;
+
+	if (max_hz > 0U) {
+		fast_words = (xl_hz == max_hz ? 1U : 0U) + (gy_hz == max_hz ? 1U : 0U) +
+			     (temp_hz == max_hz ? 1U : 0U);
+	}
+	uint32_t min_words = MAX(fast_words, 1U);
+	uint32_t total_wps = xl_hz + gy_hz + temp_hz;
+	uint64_t wtm_words = min_words;
+
+	if (data->batch_duration_ms > 0U) {
+		wtm_words = ((uint64_t)total_wps * data->batch_duration_ms) / 1000ULL;
+	} else if (max_hz >= 480U) {
+		/* Batch 4 fast BDR cycles at >=480 Hz when batch_ms=0 to limit IRQ rate. */
+		wtm_words = 4ULL * min_words;
+	} else if (data->fifo_watermark > 0U) {
+		wtm_words = data->fifo_watermark;
+	}
+
+	wtm_words = CLAMP(wtm_words, (uint64_t)min_words, (uint64_t)LSM6DSV16X_MAX_FIFO_WATERMARK);
+	if (fast_words > 1U) {
+		/* Align watermark to complete fast-channel BDR cycles. */
+		wtm_words -= wtm_words % fast_words;
+		if (wtm_words < fast_words) {
+			wtm_words = fast_words;
+		}
+	}
+	*fifo_wtm = (uint8_t)wtm_words;
+}
+
 static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_config trig_cfg)
 {
 	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
@@ -94,8 +182,9 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 	lsm6dsv16x_sflp_gbias_t gbias;
 	uint8_t accel_odr = lsm6dsv16x->accel_freq;
 	uint8_t gyro_odr = lsm6dsv16x->gyro_freq;
+	atomic_val_t target_gen = atomic_get(&lsm6dsv16x->fifo_config_gen);
 
-	/* disable FIFO as first thing */
+	/* disable FIFO before reprogramming batch rates/watermark */
 	lsm6dsv16x_fifo_mode_set(ctx, LSM6DSV16X_BYPASS_MODE);
 
 	pin_int.fifo_th = PROPERTY_DISABLE;
@@ -105,12 +194,9 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 		pin_int.fifo_th = (trig_cfg.int_fifo_th) ? PROPERTY_ENABLE : PROPERTY_DISABLE;
 		pin_int.fifo_full = (trig_cfg.int_fifo_full) ? PROPERTY_ENABLE : PROPERTY_DISABLE;
 
-		xl_batch = config->accel_batch;
-		gy_batch = config->gyro_batch;
-		temp_batch = config->temp_batch;
-
+		lsm6dsv16x_compute_dynamic_fifo_cfg(dev, &xl_batch, &gy_batch, &temp_batch,
+						    &fifo_wtm);
 		fifo_mode = LSM6DSV16X_STREAM_MODE;
-		fifo_wtm = lsm6dsv16x->fifo_watermark;
 
 		if (config->sflp_fifo_en & LSM6DSVXXX_DT_SFLP_FIFO_GAME_ROTATION) {
 			sflp_fifo.game_rotation = 1;
@@ -129,7 +215,7 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 
 	/*
 	 * Set FIFO watermark (number of unread sensor data TAG + 6 bytes
-	 * stored in FIFO) to FIFO_WATERMARK samples
+	 * stored in FIFO) to fifo_wtm words.
 	 */
 	lsm6dsv16x_fifo_watermark_set(ctx, fifo_wtm);
 
@@ -143,58 +229,56 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 	lsm6dsv16x->temp_batch_odr = temp_batch;
 #endif
 
-	lsm6dsv16x_sflp_data_rate_set(ctx, sflp_odr);
-	lsm6dsv16x->sflp_batch_odr = sflp_odr;
-	lsm6dsv16x_fifo_sflp_batch_set(ctx, sflp_fifo);
-	lsm6dsv16x_sflp_game_rotation_set(ctx, PROPERTY_ENABLE);
+	if (config->sflp_fifo_en != 0) {
+		lsm6dsv16x_sflp_data_rate_set(ctx, sflp_odr);
+		lsm6dsv16x->sflp_batch_odr = sflp_odr;
+		lsm6dsv16x_fifo_sflp_batch_set(ctx, sflp_fifo);
+		lsm6dsv16x_sflp_game_rotation_set(ctx, PROPERTY_ENABLE);
 
-	/* The gbias ODR switch is only needed when SFLP data is batched */
-	if (sflp_fifo.game_rotation || sflp_fifo.gravity || sflp_fifo.gbias) {
-		/*
-		 * Temporarily set Accel and gyro odr same as sensor fusion LP in order to
-		 * make the SFLP gbias setting effective. Then restore it to saved values.
-		 */
-		switch (sflp_odr) {
-		case LSM6DSVXXX_DT_SFLP_ODR_AT_480Hz:
-			lsm6dsv16x_accel_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_480Hz);
-			lsm6dsv16x_gyro_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_480Hz);
-			break;
+		/* The gbias ODR switch is only needed when SFLP data is batched */
+		if (sflp_fifo.game_rotation || sflp_fifo.gravity || sflp_fifo.gbias) {
+			/*
+			 * Temporarily set Accel and gyro hardware ODR same as sensor fusion LP
+			 * to make the SFLP gbias setting effective, then restore saved values
+			 * directly without bumping fifo_config_gen.
+			 */
+			lsm6dsv16x_data_rate_t tmp_odr = LSM6DSV16X_ODR_OFF;
 
-		case LSM6DSVXXX_DT_SFLP_ODR_AT_240Hz:
-			lsm6dsv16x_accel_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_240Hz);
-			lsm6dsv16x_gyro_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_240Hz);
-			break;
+			switch (sflp_odr) {
+			case LSM6DSVXXX_DT_SFLP_ODR_AT_480Hz:
+				tmp_odr = LSM6DSVXXX_DT_ODR_AT_480Hz;
+				break;
+			case LSM6DSVXXX_DT_SFLP_ODR_AT_240Hz:
+				tmp_odr = LSM6DSVXXX_DT_ODR_AT_240Hz;
+				break;
+			case LSM6DSVXXX_DT_SFLP_ODR_AT_120Hz:
+				tmp_odr = LSM6DSVXXX_DT_ODR_AT_120Hz;
+				break;
+			case LSM6DSVXXX_DT_SFLP_ODR_AT_60Hz:
+				tmp_odr = LSM6DSVXXX_DT_ODR_AT_60Hz;
+				break;
+			case LSM6DSVXXX_DT_SFLP_ODR_AT_30Hz:
+				tmp_odr = LSM6DSVXXX_DT_ODR_AT_30Hz;
+				break;
+			case LSM6DSVXXX_DT_SFLP_ODR_AT_15Hz:
+				tmp_odr = LSM6DSVXXX_DT_ODR_AT_15Hz;
+				break;
+			}
+			if (tmp_odr != LSM6DSV16X_ODR_OFF) {
+				lsm6dsv16x_xl_data_rate_set(ctx, tmp_odr);
+				lsm6dsv16x_gy_data_rate_set(ctx, tmp_odr);
+			}
 
-		case LSM6DSVXXX_DT_SFLP_ODR_AT_120Hz:
-			lsm6dsv16x_accel_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_120Hz);
-			lsm6dsv16x_gyro_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_120Hz);
-			break;
+			/* set sflp gbias */
+			gbias.gbias_x = (float)lsm6dsv16x->gbias_x_udps / 1000000;
+			gbias.gbias_y = (float)lsm6dsv16x->gbias_y_udps / 1000000;
+			gbias.gbias_z = (float)lsm6dsv16x->gbias_z_udps / 1000000;
+			lsm6dsv16x_sflp_game_gbias_set(ctx, &gbias);
 
-		case LSM6DSVXXX_DT_SFLP_ODR_AT_60Hz:
-			lsm6dsv16x_accel_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_60Hz);
-			lsm6dsv16x_gyro_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_60Hz);
-			break;
-
-		case LSM6DSVXXX_DT_SFLP_ODR_AT_30Hz:
-			lsm6dsv16x_accel_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_30Hz);
-			lsm6dsv16x_gyro_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_30Hz);
-			break;
-
-		case LSM6DSVXXX_DT_SFLP_ODR_AT_15Hz:
-			lsm6dsv16x_accel_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_15Hz);
-			lsm6dsv16x_gyro_set_odr_raw(dev, LSM6DSVXXX_DT_ODR_AT_15Hz);
-			break;
+			/* restore accel/gyro hardware odr to saved values */
+			lsm6dsv16x_xl_data_rate_set(ctx, accel_odr);
+			lsm6dsv16x_gy_data_rate_set(ctx, gyro_odr);
 		}
-
-		/* set sflp gbias */
-		gbias.gbias_x = (float)lsm6dsv16x->gbias_x_udps / 1000000;
-		gbias.gbias_y = (float)lsm6dsv16x->gbias_y_udps / 1000000;
-		gbias.gbias_z = (float)lsm6dsv16x->gbias_z_udps / 1000000;
-		lsm6dsv16x_sflp_game_gbias_set(ctx, &gbias);
-
-		/* restore accel/gyro odr to saved values */
-		lsm6dsv16x_accel_set_odr_raw(dev, accel_odr);
-		lsm6dsv16x_gyro_set_odr_raw(dev, gyro_odr);
 	}
 
 #if defined(CONFIG_LSM6DSV16X_SENSORHUB)
@@ -213,6 +297,7 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 
 	/* Turn the FIFO on last */
 	lsm6dsv16x_fifo_mode_set(ctx, fifo_mode);
+	lsm6dsv16x->applied_fifo_gen = target_gen;
 
 	/* Set pin interrupt (fifo_th could be on or off), preserving already routed sources */
 	if ((config->drdy_pin == 1) || (ON_I3C_BUS(config) && (!I3C_INT_PIN(config)))) {
@@ -251,13 +336,15 @@ void lsm6dsv16x_submit_stream(const struct device *dev, struct rtio_iodev_sqe *i
 		}
 	}
 
-	/* if any change in trig_cfg for FIFO triggers */
+	/* if any change in trig_cfg or dynamic ODR/batch config for FIFO triggers */
 	if (trig_cfg.int_fifo_th != lsm6dsv16x->trig_cfg.int_fifo_th ||
-	    trig_cfg.int_fifo_full != lsm6dsv16x->trig_cfg.int_fifo_full) {
+	    trig_cfg.int_fifo_full != lsm6dsv16x->trig_cfg.int_fifo_full ||
+	    ((trig_cfg.int_fifo_th || trig_cfg.int_fifo_full) &&
+	     atomic_get(&lsm6dsv16x->fifo_config_gen) != lsm6dsv16x->applied_fifo_gen)) {
 		lsm6dsv16x->trig_cfg.int_fifo_th = trig_cfg.int_fifo_th;
 		lsm6dsv16x->trig_cfg.int_fifo_full = trig_cfg.int_fifo_full;
 
-		/* enable/disable the FIFO */
+		/* enable/disable/reconfigure the FIFO */
 		lsm6dsv16x_config_fifo(dev, trig_cfg);
 	}
 
