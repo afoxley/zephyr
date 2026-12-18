@@ -2216,17 +2216,18 @@ int shell_execute_cmd(const struct shell *sh, const char *cmd)
 	__ASSERT(!z_flag_cmd_ctx_get(sh), "Function cannot be called"
 					  " from command context");
 
+	if (!z_shell_trylock(sh, SHELL_TX_MTX_TIMEOUT)) {
+		return -ENOEXEC;
+	}
+
 	strcpy(sh->ctx->cmd_buff, cmd);
 	sh->ctx->cmd_buff_len = cmd_len;
 	sh->ctx->cmd_buff_pos = cmd_len;
 
-	if (!z_shell_trylock(sh, SHELL_TX_MTX_TIMEOUT)) {
-		return -ENOEXEC;
-	}
 	ret_val = execute(sh);
-	z_shell_unlock(sh);
 
 	cmd_buffer_clear(sh);
+	z_shell_unlock(sh);
 
 	return ret_val;
 }
