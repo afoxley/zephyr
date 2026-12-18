@@ -521,8 +521,65 @@ ZTEST(policy_api, test_pm_policy_next_state_custom)
 	next = pm_policy_next_state(0U, 0);
 	zassert_equal(next->state, PM_STATE_SOFT_OFF);
 }
+
+/**
+ * @brief Test that pm_policy_default_next_state() can be called alongside a
+ * custom pm_policy_next_state() and honors residency thresholds,
+ * K_TICKS_FOREVER, and pm_policy_state_lock_* constraints.
+ */
+ZTEST(policy_api, test_pm_policy_default_next_state_from_custom)
+{
+	const struct pm_state_info *next;
+
+	/* Residency thresholds on CPU 0. */
+	next = pm_policy_default_next_state(0U, 0);
+	zassert_is_null(next);
+
+	next = pm_policy_default_next_state(0U, k_us_to_ticks_floor32(10999));
+	zassert_is_null(next);
+
+	next = pm_policy_default_next_state(0U, k_us_to_ticks_floor32(110000));
+	zassert_not_null(next);
+	zassert_equal(next->state, PM_STATE_RUNTIME_IDLE);
+	zassert_equal(next->min_residency_us, 100000);
+	zassert_equal(next->exit_latency_us, 10000);
+
+	next = pm_policy_default_next_state(0U, k_us_to_ticks_floor32(1100000));
+	zassert_not_null(next);
+	zassert_equal(next->state, PM_STATE_SUSPEND_TO_RAM);
+
+	next = pm_policy_default_next_state(0U, K_TICKS_FOREVER);
+	zassert_not_null(next);
+	zassert_equal(next->state, PM_STATE_SUSPEND_TO_RAM);
+
+	/* State lock on PM_STATE_RUNTIME_IDLE prevents selecting it. */
+	pm_policy_state_lock_get(PM_STATE_RUNTIME_IDLE, PM_ALL_SUBSTATES);
+	next = pm_policy_default_next_state(0U, k_us_to_ticks_floor32(110000));
+	zassert_is_null(next);
+	pm_policy_state_lock_put(PM_STATE_RUNTIME_IDLE, PM_ALL_SUBSTATES);
+
+	next = pm_policy_default_next_state(0U, k_us_to_ticks_floor32(110000));
+	zassert_not_null(next);
+	zassert_equal(next->state, PM_STATE_RUNTIME_IDLE);
+
+	/* State lock on PM_STATE_SUSPEND_TO_RAM falls back to PM_STATE_RUNTIME_IDLE. */
+	pm_policy_state_lock_get(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES);
+	next = pm_policy_default_next_state(0U, K_TICKS_FOREVER);
+	zassert_not_null(next);
+	zassert_equal(next->state, PM_STATE_RUNTIME_IDLE);
+	pm_policy_state_lock_put(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES);
+
+	next = pm_policy_default_next_state(0U, K_TICKS_FOREVER);
+	zassert_not_null(next);
+	zassert_equal(next->state, PM_STATE_SUSPEND_TO_RAM);
+}
 #else
 ZTEST(policy_api, test_pm_policy_next_state_custom)
+{
+	ztest_test_skip();
+}
+
+ZTEST(policy_api, test_pm_policy_default_next_state_from_custom)
 {
 	ztest_test_skip();
 }

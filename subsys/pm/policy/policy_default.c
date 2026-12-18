@@ -9,7 +9,7 @@
 #include <zephyr/sys/clock.h>
 #include <zephyr/pm/device.h>
 
-const struct pm_state_info *pm_policy_next_state(uint8_t cpu, int32_t ticks)
+const struct pm_state_info *pm_policy_default_next_state(uint8_t cpu, int32_t ticks)
 {
 	uint8_t num_cpu_states;
 	const struct pm_state_info *cpu_states;
@@ -48,3 +48,10 @@ const struct pm_state_info *pm_policy_next_state(uint8_t cpu, int32_t ticks)
 
 	return out_state;
 }
+
+#ifdef CONFIG_PM_POLICY_DEFAULT
+const struct pm_state_info *pm_policy_next_state(uint8_t cpu, int32_t ticks)
+{
+	return pm_policy_default_next_state(cpu, ticks);
+}
+#endif

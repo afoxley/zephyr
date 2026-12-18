@@ -107,6 +107,19 @@ const struct pm_state_info *pm_policy_next_state(uint8_t cpu, int32_t ticks);
 
 #if defined(CONFIG_PM) || defined(__DOXYGEN__)
 /**
+ * @brief Select the next PM state using Zephyr's default residency policy.
+ *
+ * Exposed so custom PM policies (@kconfig{CONFIG_PM_POLICY_CUSTOM}) can wrap
+ * the default state-selection logic without duplicating it.
+ *
+ * @param cpu CPU index.
+ * @param ticks The number of ticks to the next scheduled event.
+ *
+ * @return The selected power state, or NULL to remain in PM_STATE_ACTIVE.
+ */
+const struct pm_state_info *pm_policy_default_next_state(uint8_t cpu, int32_t ticks);
+
+/**
  * @brief Increase a power state lock counter.
  *
  * A power state will not be allowed on the first call of
@@ -313,6 +326,15 @@ int64_t pm_policy_next_custom_ticks(void);
 #endif /* CONFIG_PM_CUSTOM_TICKS_HOOK */
 
 #else
+static inline const struct pm_state_info *pm_policy_default_next_state(uint8_t cpu,
+								       int32_t ticks)
+{
+	ARG_UNUSED(cpu);
+	ARG_UNUSED(ticks);
+
+	return NULL;
+}
+
 static inline void pm_policy_state_lock_get(enum pm_state state, uint8_t substate_id)
 {
 	ARG_UNUSED(state);
