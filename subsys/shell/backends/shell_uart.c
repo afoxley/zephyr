@@ -306,12 +306,12 @@ static void polling_rx_timeout_handler(struct k_timer *timer)
 
 static void polling_init(struct shell_uart_polling *sh_uart)
 {
+	ring_buf_init(&sh_uart->rx_ringbuf, CONFIG_SHELL_BACKEND_SERIAL_RX_RING_BUFFER_SIZE,
+		      sh_uart->rx_buf);
+
 	k_timer_init(&sh_uart->rx_timer, polling_rx_timeout_handler, NULL);
 	k_timer_user_data_set(&sh_uart->rx_timer, (void *)sh_uart);
 	k_timer_start(&sh_uart->rx_timer, RX_POLL_PERIOD, RX_POLL_PERIOD);
-
-	ring_buf_init(&sh_uart->rx_ringbuf, CONFIG_SHELL_BACKEND_SERIAL_RX_RING_BUFFER_SIZE,
-		      sh_uart->rx_buf);
 }
 
 static int init(const struct shell_transport *transport,
