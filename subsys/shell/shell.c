@@ -1276,9 +1276,11 @@ static void toggle_logs_output(const struct shell *sh)
 		return;
 	}
 
-	if (backend->control_block->state == SHELL_LOG_BACKEND_ENABLED) {
+	atomic_val_t state = atomic_get(&backend->control_block->state);
+
+	if (state == SHELL_LOG_BACKEND_ENABLED) {
 		z_shell_log_backend_disable(backend);
-	} else if (backend->control_block->state == SHELL_LOG_BACKEND_DISABLED) {
+	} else if (state == SHELL_LOG_BACKEND_DISABLED) {
 		z_shell_log_backend_enable(backend, (void *)sh, sh->ctx->log_level);
 	}
 }

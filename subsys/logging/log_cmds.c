@@ -87,7 +87,7 @@ static bool shell_state_precheck(const struct shell *sh)
 	}
 
 	if (sh->log_backend &&
-	    (sh->log_backend->control_block->state == SHELL_LOG_BACKEND_UNINIT)) {
+	    (atomic_get(&sh->log_backend->control_block->state) == SHELL_LOG_BACKEND_UNINIT)) {
 		shell_error(sh, "Shell log backend not initialized.");
 		return false;
 	}

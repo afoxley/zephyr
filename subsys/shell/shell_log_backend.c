@@ -41,8 +41,8 @@ void z_shell_log_backend_enable(const struct shell_log_backend *backend,
 	if (err == 0) {
 		fifo_reset(backend);
 		log_output_ctx_set(backend->log_output, ctx);
-		backend->control_block->dropped_cnt = 0;
-		backend->control_block->state = SHELL_LOG_BACKEND_ENABLED;
+		atomic_set(&backend->control_block->dropped_cnt, 0);
+		atomic_set(&backend->control_block->state, SHELL_LOG_BACKEND_ENABLED);
 		/*
 		 * Activate the backend in the logging core as the last step.
 		 * The core dispatches messages only to active backends, so
@@ -58,7 +58,7 @@ void z_shell_log_backend_enable(const struct shell_log_backend *backend,
 void z_shell_log_backend_disable(const struct shell_log_backend *backend)
 {
 	log_backend_disable(backend->backend);
-	backend->control_block->state = SHELL_LOG_BACKEND_DISABLED;
+	atomic_set(&backend->control_block->state, SHELL_LOG_BACKEND_DISABLED);
 }
 
 bool z_shell_log_backend_process(const struct shell_log_backend *backend)
@@ -100,9 +100,8 @@ static void panic(const struct log_backend *const backend)
 	err = sh->iface->api->enable(sh->iface, true);
 
 	if (err == 0) {
-		sh->log_backend->control_block->state =
-						SHELL_LOG_BACKEND_PANIC;
 		z_flag_sync_mode_set(sh, true);
+		atomic_set(&sh->log_backend->control_block->state, SHELL_LOG_BACKEND_PANIC);
 
 		/* Move to the start of next line. */
 		z_shell_multiline_data_calc(&sh->ctx->vt100_ctx.cons,
@@ -256,12 +255,13 @@ static void process(const struct log_backend *const backend,
 	const struct shell_log_backend *log_backend = sh->log_backend;
 	struct mpsc_pbuf_buffer *mpsc_buffer = log_backend->mpsc_buffer;
 	const struct log_output *log_output = log_backend->log_output;
-	bool colors = IS_ENABLED(CONFIG_SHELL_VT100_COLORS) &&
-			z_flag_use_colors_get(sh);
 
-	switch (sh->log_backend->control_block->state) {
+	switch (atomic_get(&sh->log_backend->control_block->state)) {
 	case SHELL_LOG_BACKEND_ENABLED:
 		if (IS_ENABLED(CONFIG_LOG_MODE_IMMEDIATE)) {
+			bool colors = IS_ENABLED(CONFIG_SHELL_VT100_COLORS) &&
+					z_flag_use_colors_get(sh);
+
 			process_log_msg(sh, log_output, msg, true, colors);
 		} else {
 			if (copy_to_pbuffer(mpsc_buffer, msg, log_backend->timeout)) {
@@ -275,10 +275,14 @@ static void process(const struct log_backend *const backend,
 		}
 
 		break;
-	case SHELL_LOG_BACKEND_PANIC:
+	case SHELL_LOG_BACKEND_PANIC: {
+		bool colors = IS_ENABLED(CONFIG_SHELL_VT100_COLORS) &&
+				z_flag_use_colors_get(sh);
+
 		process_log_msg(sh, log_output, msg, false, colors);
 
 		break;
+	}
 
 	case SHELL_LOG_BACKEND_DISABLED:
 		__fallthrough;
