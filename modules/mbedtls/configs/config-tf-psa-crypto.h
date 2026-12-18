@@ -41,7 +41,14 @@
 #define MBEDTLS_PSA_DRIVER_GET_ENTROPY
 #endif
 
-#if defined(CONFIG_MBEDTLS_HAVE_ASM)
+#if defined(__has_feature)
+#define Z_MBEDTLS_HAVE_MSAN __has_feature(memory_sanitizer)
+#else
+#define Z_MBEDTLS_HAVE_MSAN 0
+#endif
+
+#if defined(CONFIG_MBEDTLS_HAVE_ASM) && !defined(CONFIG_MSAN) && !defined(MEMORY_SANITIZER) && \
+	!Z_MBEDTLS_HAVE_MSAN
 #define MBEDTLS_HAVE_ASM
 #endif
 
