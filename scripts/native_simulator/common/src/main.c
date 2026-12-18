@@ -22,6 +22,21 @@
 #include "nsi_config.h"
 #include "nsi_cpu_ctrl.h"
 
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+/*
+ * Zephyr's linker script redirects .init_array.* (including Clang's
+ * msan.module_ctor in .init_array.0) into a Zephyr-managed init_array section
+ * that only runs during z_cstart(). When native_simulator is linked in a
+ * single pass (as in Bazel), register __msan_init in .preinit_array so MSan
+ * shadow memory is mapped before main() / nsi_init() executes.
+ */
+extern void __msan_init(void);
+__attribute__((section(".preinit_array"), used))
+static void (*const nsi_msan_preinit)(void) = __msan_init;
+#endif
+#endif
+
 int nsi_exit_inner(int exit_code)
 {
 	static int max_exit_code;
