@@ -159,23 +159,27 @@ void z_sched_cpu_usage(uint8_t cpu_id, struct k_thread_runtime_stats *stats)
 	cpu = &_kernel.cpus[cpu_id];
 
 	if (cpu == _current_cpu) {
-		uint32_t  now = usage_now();
-		uint32_t cycles = now - cpu->usage0;
+		uint32_t u0 = cpu->usage0;
 
-		/*
-		 * Getting stats for the current CPU. Update both its
-		 * current thread stats and the CPU stats as the CPU's
-		 * [usage0] field will also get updated. This keeps all
-		 * that information up-to-date.
-		 */
+		if (u0 != 0U) {
+			uint32_t now = usage_now();
+			uint32_t cycles = now - u0;
 
-		if (cpu->current->base.usage.track_usage) {
-			sched_thread_update_usage(cpu->current, cycles);
+			/*
+			 * Getting stats for the current CPU. Update both its
+			 * current thread stats and the CPU stats as the CPU's
+			 * [usage0] field will also get updated. This keeps all
+			 * that information up-to-date.
+			 */
+
+			if (cpu->current->base.usage.track_usage) {
+				sched_thread_update_usage(cpu->current, cycles);
+			}
+
+			sched_cpu_update_usage(cpu, cycles);
+
+			cpu->usage0 = now;
 		}
-
-		sched_cpu_update_usage(cpu, cycles);
-
-		cpu->usage0 = now;
 	} else if (cpu->usage->track_usage) {
 		/*
 		 * Getting stats for another CPU. Its counters only advance when
@@ -188,8 +192,12 @@ void z_sched_cpu_usage(uint8_t cpu_id, struct k_thread_runtime_stats *stats)
 		 * Without this, a CPU that ran and then went idle reports all of
 		 * the elapsed time as execution time, i.e. a 100% load.
 		 */
-		pending = usage_now() - cpu->usage0;
-		pending_is_idle = (cpu->current == cpu->idle_thread);
+		uint32_t u0 = cpu->usage0;
+
+		if (u0 != 0U) {
+			pending = usage_now() - u0;
+			pending_is_idle = (cpu->current == cpu->idle_thread);
+		}
 	}
 
 	stats->total_cycles     = cpu->usage->total +
@@ -227,23 +235,27 @@ void z_sched_thread_usage(struct k_thread *thread,
 
 
 	if (thread == cpu->current) {
-		uint32_t now = usage_now();
-		uint32_t cycles = now - cpu->usage0;
+		uint32_t u0 = cpu->usage0;
 
-		/*
-		 * Getting stats for the current thread. Update both the
-		 * current thread stats and its CPU stats as the CPU's
-		 * [usage0] field will also get updated. This keeps all
-		 * that information up-to-date.
-		 */
+		if (u0 != 0U) {
+			uint32_t now = usage_now();
+			uint32_t cycles = now - u0;
 
-		if (thread->base.usage.track_usage) {
-			sched_thread_update_usage(thread, cycles);
+			/*
+			 * Getting stats for the current thread. Update both the
+			 * current thread stats and its CPU stats as the CPU's
+			 * [usage0] field will also get updated. This keeps all
+			 * that information up-to-date.
+			 */
+
+			if (thread->base.usage.track_usage) {
+				sched_thread_update_usage(thread, cycles);
+			}
+
+			sched_cpu_update_usage(cpu, cycles);
+
+			cpu->usage0 = now;
 		}
-
-		sched_cpu_update_usage(cpu, cycles);
-
-		cpu->usage0 = now;
 	}
 
 	stats->execution_cycles = thread->base.usage.total;
@@ -288,11 +300,15 @@ int k_thread_runtime_stats_enable(k_tid_t  thread)
 		thread->base.usage.current = 0;
 
 		if (thread == cpu->current) {
-			uint32_t now = usage_now();
+			uint32_t u0 = cpu->usage0;
 
-			sched_cpu_update_usage(cpu, now - cpu->usage0);
+			if (u0 != 0U) {
+				uint32_t now = usage_now();
 
-			cpu->usage0 = now;
+				sched_cpu_update_usage(cpu, now - u0);
+
+				cpu->usage0 = now;
+			}
 		}
 	}
 
@@ -316,13 +332,17 @@ int k_thread_runtime_stats_disable(k_tid_t  thread)
 		thread->base.usage.track_usage = false;
 
 		if (thread == cpu->current) {
-			uint32_t now = usage_now();
-			uint32_t cycles = now - cpu->usage0;
+			uint32_t u0 = cpu->usage0;
 
-			sched_thread_update_usage(thread, cycles);
-			sched_cpu_update_usage(cpu, cycles);
+			if (u0 != 0U) {
+				uint32_t now = usage_now();
+				uint32_t cycles = now - u0;
 
-			cpu->usage0 = now;
+				sched_thread_update_usage(thread, cycles);
+				sched_cpu_update_usage(cpu, cycles);
+
+				cpu->usage0 = now;
+			}
 		}
 	}
 
@@ -463,11 +483,15 @@ int z_thread_stats_reset(struct k_obj_core *obj_core)
 
 	/* Update the current CPU stats. */
 
-	uint32_t now = usage_now();
+	uint32_t u0 = _current_cpu->usage0;
 
-	sched_cpu_update_usage(_current_cpu, now - _current_cpu->usage0);
+	if (u0 != 0U) {
+		uint32_t now = usage_now();
 
-	_current_cpu->usage0 = now;
+		sched_cpu_update_usage(_current_cpu, now - u0);
+
+		_current_cpu->usage0 = now;
+	}
 
 	k_spin_unlock(&usage_lock, key);
 

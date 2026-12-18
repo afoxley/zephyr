@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <ksched.h>
 #include <zephyr/ztest.h>
 
 #define HELPER_STACK_SIZE (500 + CONFIG_TEST_EXTRA_STACK_SIZE)
@@ -621,6 +622,97 @@ ZTEST(usage_api, test_thread_stats_usage)
 	/* Abort the helper thread */
 
 	k_thread_abort(tid);
+}
+
+static void get_cpu_stats(k_thread_runtime_stats_t *stats)
+{
+#ifdef CONFIG_SCHED_THREAD_USAGE_ALL
+	k_thread_runtime_stats_cpu_get(0, stats);
+#else
+	k_thread_runtime_stats_all_get(stats);
+#endif
+}
+
+/**
+ * @brief Verify runtime stats queries ignore zero cpu->usage0 sentinel
+ *
+ * When usage accounting is stopped (for example inside an architecture ISR
+ * that calls z_sched_usage_stop() on entry), cpu->usage0 is 0. Querying,
+ * enabling, or disabling runtime stats while usage0 == 0 must not subtract
+ * 0 from usage_now() or overwrite usage0 with a non-zero timestamp.
+ */
+ZTEST(usage_api, test_stats_query_while_usage_stopped)
+{
+	k_thread_runtime_stats_t thread_before;
+	k_thread_runtime_stats_t thread_after1;
+	k_thread_runtime_stats_t thread_after2;
+	k_thread_runtime_stats_t cpu_before;
+	k_thread_runtime_stats_t cpu_after1;
+	k_thread_runtime_stats_t cpu_after2;
+	uint32_t usage0_after_cpu;
+	uint32_t usage0_after_thread;
+	unsigned int key;
+
+	/* Busy-loop first so total_cycles and usage_now() are non-trivial without
+	 * entering idle (which would reset cpu->usage->current and add windows).
+	 */
+	busy_loop(2);
+
+	key = irq_lock();
+
+	k_thread_runtime_stats_get(_current, &thread_before);
+	get_cpu_stats(&cpu_before);
+
+	z_sched_usage_stop();
+
+	get_cpu_stats(&cpu_after1);
+	usage0_after_cpu = _current_cpu->usage0;
+
+	k_thread_runtime_stats_get(_current, &thread_after1);
+	usage0_after_thread = _current_cpu->usage0;
+
+	get_cpu_stats(&cpu_after2);
+	k_thread_runtime_stats_get(_current, &thread_after2);
+
+#ifdef CONFIG_SCHED_THREAD_USAGE_ANALYSIS
+	k_thread_runtime_stats_t thread_after_disable;
+	k_thread_runtime_stats_t cpu_after_disable;
+	uint32_t usage0_after_enable;
+
+	k_thread_runtime_stats_disable(_current);
+	k_thread_runtime_stats_get(_current, &thread_after_disable);
+	get_cpu_stats(&cpu_after_disable);
+	k_thread_runtime_stats_enable(_current);
+	usage0_after_enable = _current_cpu->usage0;
+#endif
+
+	z_sched_usage_start(_current);
+	irq_unlock(key);
+
+	zassert_equal(usage0_after_cpu, 0U,
+		      "z_sched_cpu_usage() must leave usage0 == 0 when stopped");
+	zassert_equal(usage0_after_thread, 0U,
+		      "z_sched_thread_usage() must leave usage0 == 0 when stopped");
+	zassert_equal(cpu_after2.total_cycles, cpu_after1.total_cycles,
+		      "CPU total_cycles changed while usage accounting stopped");
+	zassert_equal(thread_after2.total_cycles, thread_after1.total_cycles,
+		      "Thread total_cycles changed while usage accounting stopped");
+#ifdef CONFIG_SCHED_THREAD_USAGE_ALL
+	zassert_true((cpu_after1.total_cycles - cpu_before.total_cycles) <
+		     cpu_before.total_cycles,
+		     "CPU total_cycles jumped by usage_now() when usage0 == 0");
+#endif
+	zassert_true((thread_after1.total_cycles - thread_before.total_cycles) <
+		     thread_before.total_cycles,
+		     "Thread total_cycles jumped by usage_now() when usage0 == 0");
+#ifdef CONFIG_SCHED_THREAD_USAGE_ANALYSIS
+	zassert_equal(thread_after_disable.total_cycles, thread_after1.total_cycles,
+		      "k_thread_runtime_stats_disable() added cycles when usage0 == 0");
+	zassert_equal(cpu_after_disable.total_cycles, cpu_after1.total_cycles,
+		      "k_thread_runtime_stats_disable() added CPU cycles when usage0 == 0");
+	zassert_equal(usage0_after_enable, 0U,
+		      "k_thread_runtime_stats_enable() must leave usage0 == 0 when stopped");
+#endif
 }
 
 ZTEST_SUITE(usage_api, NULL, NULL,
