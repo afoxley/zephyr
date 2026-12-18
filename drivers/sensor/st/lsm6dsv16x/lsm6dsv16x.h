@@ -167,7 +167,12 @@ struct lsm6dsv16x_data {
 	uint8_t gyro_fs;
 
 #ifdef CONFIG_LSM6DSV16X_STREAM
-	struct rtio_iodev_sqe *streaming_sqe;
+	atomic_ptr_t streaming_sqe;
+	atomic_t read_in_flight;
+	atomic_t stream_stop_requested;
+	atomic_ptr_t pending_stop_sqe;
+	struct k_mutex stream_lock;
+	struct k_work stop_work;
 	struct rtio *rtio_ctx;
 	struct rtio_iodev *iodev;
 	uint64_t timestamp;

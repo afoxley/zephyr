@@ -140,6 +140,14 @@ void lsm6dsv16x_submit_sync(struct rtio_iodev_sqe *iodev_sqe)
 
 void lsm6dsv16x_submit(const struct device *dev, struct rtio_iodev_sqe *iodev_sqe)
 {
+#ifdef CONFIG_LSM6DSV16X_STREAM
+	const struct sensor_read_config *cfg = iodev_sqe->sqe.iodev->data;
+	struct lsm6dsv16x_data *data = dev->data;
+
+	if (cfg != NULL && cfg->is_streaming) {
+		atomic_set(&data->stream_stop_requested, (cfg->count == 0U) ? 1 : 0);
+	}
+#endif
 	struct rtio_work_req *req = rtio_work_req_alloc();
 
 	if (req == NULL) {

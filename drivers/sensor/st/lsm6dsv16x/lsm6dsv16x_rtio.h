@@ -19,6 +19,7 @@ int lsm6dsv16x_gbias_get_config(const struct device *dev, enum sensor_channel ch
 				enum sensor_attribute attr, struct sensor_value *val);
 void lsm6dsv16x_submit(const struct device *sensor, struct rtio_iodev_sqe *iodev_sqe);
 
+void lsm6dsv16x_stream_init(const struct device *dev);
 void lsm6dsv16x_submit_stream(const struct device *sensor, struct rtio_iodev_sqe *iodev_sqe);
 void lsm6dsv16x_stream_irq_handler(const struct device *dev);
 

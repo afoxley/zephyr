@@ -23,8 +23,10 @@ static void lsm6dsv16x_config_drdy(const struct device *dev, struct trigger_conf
 	lsm6dsv16x_pin_int_route_t pin_int;
 	int16_t buf[3];
 
-	/* dummy read: re-trigger interrupt */
-	lsm6dsv16x_acceleration_raw_get(ctx, buf);
+	if (trig_cfg.int_drdy) {
+		/* dummy read: re-trigger interrupt */
+		lsm6dsv16x_acceleration_raw_get(ctx, buf);
+	}
 
 	/* Set pin interrupt, preserving already routed sources */
 	if ((config->drdy_pin == 1) || (ON_I3C_BUS(config) && (!I3C_INT_PIN(config)))) {
@@ -228,14 +230,158 @@ static void lsm6dsv16x_config_fifo(const struct device *dev, struct trigger_conf
 	}
 }
 
-void lsm6dsv16x_submit_stream(const struct device *dev, struct rtio_iodev_sqe *iodev_sqe)
+/*
+ * A cancelled request completes for the last time. The FIFO keeps batching until the
+ * next stream starts, so forget the FIFO trigger setup: the next stream then
+ * reconfigures the FIFO, which flushes it, instead of reading stale samples first.
+ */
+static void lsm6dsv16x_stream_end_check(struct lsm6dsv16x_data *lsm6dsv16x,
+					struct rtio_iodev_sqe *iodev_sqe)
+{
+	if (rtio_iodev_sqe_is_canceled(iodev_sqe)) {
+		lsm6dsv16x->trig_cfg.int_fifo_th = 0;
+		lsm6dsv16x->trig_cfg.int_fifo_full = 0;
+	}
+}
+
+static void lsm6dsv16x_apply_stop_hw_locked(const struct device *dev)
 {
 	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
+	struct trigger_config zero_cfg = { 0 };
+
+	if (lsm6dsv16x->trig_cfg.int_fifo_th || lsm6dsv16x->trig_cfg.int_fifo_full) {
+		lsm6dsv16x->trig_cfg.int_fifo_th = 0;
+		lsm6dsv16x->trig_cfg.int_fifo_full = 0;
+		lsm6dsv16x_config_fifo(dev, zero_cfg);
+	}
+	if (lsm6dsv16x->trig_cfg.int_drdy) {
+		lsm6dsv16x->trig_cfg.int_drdy = 0;
+		lsm6dsv16x_config_drdy(dev, zero_cfg);
+	}
+}
+
+static void lsm6dsv16x_stop_work_handler(struct k_work *work)
+{
+	struct lsm6dsv16x_data *lsm6dsv16x =
+		CONTAINER_OF(work, struct lsm6dsv16x_data, stop_work);
+	const struct device *dev = lsm6dsv16x->dev;
+	struct rtio_iodev_sqe *stop_sqe = NULL;
+
+	k_mutex_lock(&lsm6dsv16x->stream_lock, K_FOREVER);
+	if (atomic_get(&lsm6dsv16x->read_in_flight) == 0) {
+		stop_sqe = (struct rtio_iodev_sqe *)atomic_ptr_set(
+			&lsm6dsv16x->pending_stop_sqe, NULL);
+		if (stop_sqe != NULL) {
+			lsm6dsv16x_apply_stop_hw_locked(dev);
+		}
+	}
+	k_mutex_unlock(&lsm6dsv16x->stream_lock);
+
+	if (stop_sqe != NULL) {
+		rtio_iodev_sqe_ok(stop_sqe, 0);
+	}
+}
+
+void lsm6dsv16x_stream_init(const struct device *dev)
+{
+	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
+
+	k_mutex_init(&lsm6dsv16x->stream_lock);
+	k_work_init(&lsm6dsv16x->stop_work, lsm6dsv16x_stop_work_handler);
+}
+
+static void lsm6dsv16x_finish_read_op(const struct device *dev,
+				      struct rtio_iodev_sqe *completed,
+				      int result,
+				      bool reenable_gpio)
+{
 #if LSM6DSVXXX_ANY_INST_ON_BUS_STATUS_OKAY(i3c)
 	const struct lsm6dsv16x_config *config = dev->config;
 #endif
+	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
+	bool stop_pending = (atomic_ptr_get(&lsm6dsv16x->pending_stop_sqe) != NULL) ||
+			    (atomic_get(&lsm6dsv16x->stream_stop_requested) != 0);
+	bool read_finished = (atomic_dec(&lsm6dsv16x->read_in_flight) == 1);
+
+	if (completed != NULL) {
+		lsm6dsv16x_stream_end_check(lsm6dsv16x, completed);
+		if (result < 0) {
+			rtio_iodev_sqe_err(completed, result);
+		} else if (stop_pending) {
+			rtio_iodev_sqe_err(completed, -ECANCELED);
+		} else {
+			rtio_iodev_sqe_ok(completed, 0);
+		}
+	}
+
+	if (read_finished && atomic_ptr_get(&lsm6dsv16x->pending_stop_sqe) != NULL) {
+		k_work_submit(&lsm6dsv16x->stop_work);
+		return;
+	}
+
+	if (!stop_pending && reenable_gpio && (!ON_I3C_BUS(config) || (I3C_INT_PIN(config)))) {
+		gpio_pin_interrupt_configure_dt(lsm6dsv16x->drdy_gpio, GPIO_INT_EDGE_TO_ACTIVE);
+	}
+}
+
+static int lsm6dsv16x_rtio_read_regs_async(const struct device *dev,
+					   uint8_t reg_addr,
+					   uint8_t *buf,
+					   uint32_t len,
+					   struct rtio_iodev_sqe *streaming_sqe,
+					   rtio_callback_t complete_op_cb)
+{
+	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
+	struct rtio *r = lsm6dsv16x->rtio_ctx;
+	struct rtio_sqe *write_addr = rtio_sqe_acquire(r);
+	struct rtio_sqe *read_reg = rtio_sqe_acquire(r);
+	struct rtio_sqe *complete_op = rtio_sqe_acquire(r);
+
+	if (write_addr == NULL || read_reg == NULL || complete_op == NULL) {
+		rtio_sqe_drop_all(r);
+		return -ENOMEM;
+	}
+
+	uint8_t bus_reg = lsm6dsv16x_bus_reg(lsm6dsv16x->bus_type, reg_addr);
+
+	rtio_sqe_prep_tiny_write(write_addr, lsm6dsv16x->iodev, RTIO_PRIO_NORM,
+				 &bus_reg, 1, NULL);
+	write_addr->flags = RTIO_SQE_TRANSACTION;
+
+	rtio_sqe_prep_read(read_reg, lsm6dsv16x->iodev, RTIO_PRIO_NORM, buf, len, NULL);
+	read_reg->flags = RTIO_SQE_CHAINED;
+
+	switch (lsm6dsv16x->bus_type) {
+	case RTIO_BUS_I2C:
+		read_reg->iodev_flags |= RTIO_IODEV_I2C_STOP | RTIO_IODEV_I2C_RESTART;
+		break;
+	case RTIO_BUS_I3C:
+		read_reg->iodev_flags |= RTIO_IODEV_I3C_STOP | RTIO_IODEV_I3C_RESTART;
+		break;
+	case RTIO_BUS_SPI:
+	default:
+		break;
+	}
+
+	rtio_sqe_prep_callback_no_cqe(complete_op, complete_op_cb, (void *)dev, streaming_sqe);
+
+	rtio_submit(r, 0);
+	return 0;
+}
+
+void lsm6dsv16x_submit_stream(const struct device *dev, struct rtio_iodev_sqe *iodev_sqe)
+{
+	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
+	const struct lsm6dsv16x_config *config = dev->config;
 	const struct sensor_read_config *cfg = iodev_sqe->sqe.iodev->data;
 	struct trigger_config trig_cfg = { 0 };
+
+	if (!config->trig_enabled) {
+		rtio_iodev_sqe_err(iodev_sqe, -ENOTSUP);
+		return;
+	}
+
+	k_mutex_lock(&lsm6dsv16x->stream_lock, K_FOREVER);
 
 	if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
 		gpio_pin_interrupt_configure_dt(lsm6dsv16x->drdy_gpio, GPIO_INT_DISABLE);
@@ -250,6 +396,80 @@ void lsm6dsv16x_submit_stream(const struct device *dev, struct rtio_iodev_sqe *i
 			trig_cfg.int_drdy = 1;
 		}
 	}
+
+	/*
+	 * No triggers requested: cancel any parked streaming SQE and stop the
+	 * hardware stream once any in-flight async read completes.
+	 */
+	if (!trig_cfg.int_fifo_th && !trig_cfg.int_fifo_full && !trig_cfg.int_drdy) {
+		struct rtio_iodev_sqe *prev =
+			(struct rtio_iodev_sqe *)atomic_ptr_set(&lsm6dsv16x->streaming_sqe, NULL);
+		struct rtio_iodev_sqe *prev_stop =
+			(struct rtio_iodev_sqe *)atomic_ptr_set(&lsm6dsv16x->pending_stop_sqe,
+								iodev_sqe);
+		struct rtio_iodev_sqe *stop_sqe = NULL;
+
+		if (atomic_get(&lsm6dsv16x->read_in_flight) == 0) {
+			stop_sqe = (struct rtio_iodev_sqe *)atomic_ptr_set(
+				&lsm6dsv16x->pending_stop_sqe, NULL);
+			if (stop_sqe != NULL) {
+				lsm6dsv16x_apply_stop_hw_locked(dev);
+			}
+		}
+		k_mutex_unlock(&lsm6dsv16x->stream_lock);
+
+		if (prev != NULL && prev != iodev_sqe) {
+			rtio_iodev_sqe_err(prev, -ECANCELED);
+		}
+		if (prev_stop != NULL && prev_stop != iodev_sqe) {
+			rtio_iodev_sqe_ok(prev_stop, 0);
+		}
+		if (stop_sqe != NULL) {
+			rtio_iodev_sqe_ok(stop_sqe, 0);
+		}
+		return;
+	}
+
+	/*
+	 * If a stop request was already submitted after this start SQE on the
+	 * multi-thread RTIO workqueue, cancel this superseded start without
+	 * re-enabling the FIFO.
+	 */
+	if (atomic_get(&lsm6dsv16x->stream_stop_requested) != 0) {
+		k_mutex_unlock(&lsm6dsv16x->stream_lock);
+		rtio_iodev_sqe_err(iodev_sqe, -ECANCELED);
+		return;
+	}
+
+	/*
+	 * Reject a new start while an older async read is still active on the
+	 * internal RTIO context so FIFO reconfiguration and new IRQs cannot
+	 * overlap in-flight bus transactions or scratch state.
+	 */
+	if (atomic_get(&lsm6dsv16x->read_in_flight) != 0) {
+		k_mutex_unlock(&lsm6dsv16x->stream_lock);
+		rtio_iodev_sqe_err(iodev_sqe, -EBUSY);
+		return;
+	}
+
+	struct rtio_iodev_sqe *prev =
+		(struct rtio_iodev_sqe *)atomic_ptr_set(&lsm6dsv16x->streaming_sqe, NULL);
+
+	if (atomic_get(&lsm6dsv16x->read_in_flight) != 0) {
+		if (prev != NULL && prev != iodev_sqe) {
+			atomic_ptr_set(&lsm6dsv16x->streaming_sqe, prev);
+		}
+		k_mutex_unlock(&lsm6dsv16x->stream_lock);
+		rtio_iodev_sqe_err(iodev_sqe, -EBUSY);
+		return;
+	}
+
+	/*
+	 * No read is in flight; supersede any pending stop SQE without
+	 * disabling hardware so it cannot tear down the restarted stream.
+	 */
+	struct rtio_iodev_sqe *superseded_stop =
+		(struct rtio_iodev_sqe *)atomic_ptr_set(&lsm6dsv16x->pending_stop_sqe, NULL);
 
 	/* if any change in trig_cfg for FIFO triggers */
 	if (trig_cfg.int_fifo_th != lsm6dsv16x->trig_cfg.int_fifo_th ||
@@ -269,24 +489,18 @@ void lsm6dsv16x_submit_stream(const struct device *dev, struct rtio_iodev_sqe *i
 		lsm6dsv16x_config_drdy(dev, trig_cfg);
 	}
 
-	lsm6dsv16x->streaming_sqe = iodev_sqe;
+	atomic_ptr_set(&lsm6dsv16x->streaming_sqe, iodev_sqe);
 
 	if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
 		gpio_pin_interrupt_configure_dt(lsm6dsv16x->drdy_gpio, GPIO_INT_EDGE_TO_ACTIVE);
 	}
-}
+	k_mutex_unlock(&lsm6dsv16x->stream_lock);
 
-/*
- * A cancelled request completes for the last time. The FIFO keeps batching until the
- * next stream starts, so forget the FIFO trigger setup: the next stream then
- * reconfigures the FIFO, which flushes it, instead of reading stale samples first.
- */
-static void lsm6dsv16x_stream_end_check(struct lsm6dsv16x_data *lsm6dsv16x,
-					struct rtio_iodev_sqe *iodev_sqe)
-{
-	if (rtio_iodev_sqe_is_canceled(iodev_sqe)) {
-		lsm6dsv16x->trig_cfg.int_fifo_th = 0;
-		lsm6dsv16x->trig_cfg.int_fifo_full = 0;
+	if (superseded_stop != NULL) {
+		rtio_iodev_sqe_ok(superseded_stop, 0);
+	}
+	if (prev != NULL && prev != iodev_sqe) {
+		rtio_iodev_sqe_err(prev, -ECANCELED);
 	}
 }
 
@@ -296,23 +510,19 @@ static void lsm6dsv16x_stream_end_check(struct lsm6dsv16x_data *lsm6dsv16x,
 static void lsm6dsv16x_complete_op_cb(struct rtio *r, const struct rtio_sqe *sqe,
 				      int result, void *arg)
 {
-	ARG_UNUSED(result);
-
 	const struct device *dev = arg;
-#if LSM6DSVXXX_ANY_INST_ON_BUS_STATUS_OKAY(i3c)
-	const struct lsm6dsv16x_config *config = dev->config;
-#endif
-	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
 
 	/*
-	 * Mark operation completed
+	 * Drain the internal RTIO CQ so failed bus transactions do not poison
+	 * subsequent batches, then complete the claimed streaming SQE.
 	 */
-	lsm6dsv16x_stream_end_check(lsm6dsv16x, sqe->userdata);
-	rtio_iodev_sqe_ok(sqe->userdata, 0);
-	lsm6dsv16x->streaming_sqe = NULL;
-	if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
-		gpio_pin_interrupt_configure_dt(lsm6dsv16x->drdy_gpio, GPIO_INT_EDGE_TO_ACTIVE);
+	struct rtio_iodev_sqe *completed = sqe->userdata;
+	int cq_res = rtio_flush_completion_queue(r);
+
+	if (result >= 0 && cq_res < 0) {
+		result = cq_res;
 	}
+	lsm6dsv16x_finish_read_op(dev, completed, result, true);
 }
 
 /*
@@ -328,16 +538,16 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 	const struct lsm6dsv16x_config *config = dev->config;
 	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
 	struct rtio *rtio = lsm6dsv16x->rtio_ctx;
-	struct gpio_dt_spec *irq_gpio = lsm6dsv16x->drdy_gpio;
 	struct rtio_iodev *iodev = lsm6dsv16x->iodev;
 	struct sensor_read_config *read_config;
 	uint8_t fifo_th = 0, fifo_full = 0;
 	uint16_t fifo_count;
+	struct rtio_iodev_sqe *streaming_sqe = sqe->userdata;
 
 	/* At this point, no sqe request is queued should be considered as a bug */
-	__ASSERT_NO_MSG(lsm6dsv16x->streaming_sqe != NULL);
+	__ASSERT_NO_MSG(streaming_sqe != NULL);
 
-	read_config = (struct sensor_read_config *)lsm6dsv16x->streaming_sqe->sqe.iodev->data;
+	read_config = (struct sensor_read_config *)streaming_sqe->sqe.iodev->data;
 	__ASSERT_NO_MSG(read_config != NULL);
 	__ASSERT_NO_MSG(read_config->is_streaming == true);
 
@@ -370,13 +580,7 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 	/* check if no threshold/full fifo interrupt or spurious interrupts */
 	if (!has_fifo_ths_trig && !has_fifo_full_trig) {
 		/* complete operation with no error */
-		lsm6dsv16x_stream_end_check(lsm6dsv16x, sqe->userdata);
-		rtio_iodev_sqe_ok(sqe->userdata, 0);
-
-		lsm6dsv16x->streaming_sqe = NULL;
-		if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
-			gpio_pin_interrupt_configure_dt(irq_gpio, GPIO_INT_EDGE_TO_ACTIVE);
-		}
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, 0, true);
 		return;
 	}
 
@@ -387,8 +591,7 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 
 	/* Bail/cancel attempt to read sensor on any error */
 	if (res != 0) {
-		rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, res);
-		lsm6dsv16x->streaming_sqe = NULL;
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, res, true);
 		return;
 	}
 
@@ -409,14 +612,9 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 		uint8_t *buf;
 		uint32_t buf_len;
 
-		/* Clear streaming_sqe since we're done with the call */
-		if (rtio_sqe_rx_buf(lsm6dsv16x->streaming_sqe, sizeof(struct lsm6dsv16x_fifo_data),
+		if (rtio_sqe_rx_buf(streaming_sqe, sizeof(struct lsm6dsv16x_fifo_data),
 				    sizeof(struct lsm6dsv16x_fifo_data), &buf, &buf_len) != 0) {
-			rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, -ENOMEM);
-			lsm6dsv16x->streaming_sqe = NULL;
-			if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
-				gpio_pin_interrupt_configure_dt(irq_gpio, GPIO_INT_EDGE_TO_ACTIVE);
-			}
+			lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
 			return;
 		}
 
@@ -428,14 +626,6 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 		rx_data->int_status = lsm6dsv16x->fifo_status[1];
 		rx_data->fifo_count = 0;
 
-		/* complete request with ok */
-		lsm6dsv16x_stream_end_check(lsm6dsv16x, lsm6dsv16x->streaming_sqe);
-		rtio_iodev_sqe_ok(lsm6dsv16x->streaming_sqe, 0);
-		lsm6dsv16x->streaming_sqe = NULL;
-		if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
-			gpio_pin_interrupt_configure_dt(irq_gpio, GPIO_INT_EDGE_TO_ACTIVE);
-		}
-
 		if (data_opt == SENSOR_STREAM_DATA_DROP) {
 
 			/*
@@ -446,19 +636,30 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 			 *   lsm6dsv16x_fifo_mode_set(ctx, LSM6DSV16X_BYPASS_MODE);
 			 */
 			struct rtio_sqe *write_fifo_mode = rtio_sqe_acquire(rtio);
-			uint8_t lsm6dsv16x_fifo_mode_set[] = {
-				LSM6DSV16X_FIFO_CTRL4,
-				LSM6DSV16X_BYPASS_MODE,
-			};
 
-			write_fifo_mode->flags |= RTIO_SQE_NO_RESPONSE;
-			rtio_sqe_prep_tiny_write(write_fifo_mode, iodev,
-						 RTIO_PRIO_NORM, lsm6dsv16x_fifo_mode_set,
-						 ARRAY_SIZE(lsm6dsv16x_fifo_mode_set), NULL);
+			if (write_fifo_mode != NULL) {
+				uint8_t lsm6dsv16x_fifo_mode_set[] = {
+					LSM6DSV16X_FIFO_CTRL4,
+					LSM6DSV16X_BYPASS_MODE,
+				};
 
-			rtio_submit(rtio, 0);
+				rtio_sqe_prep_tiny_write(write_fifo_mode, iodev,
+							 RTIO_PRIO_NORM, lsm6dsv16x_fifo_mode_set,
+							 ARRAY_SIZE(lsm6dsv16x_fifo_mode_set),
+							 NULL);
+				write_fifo_mode->flags |= RTIO_SQE_NO_RESPONSE;
+
+				rtio_submit(rtio, 0);
+			}
 		}
 
+		/* complete request with ok */
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, 0, true);
+		return;
+	}
+
+	if (fifo_count == 0U) {
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, 0, true);
 		return;
 	}
 
@@ -467,13 +668,9 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 	uint32_t fifo_read_size = LSM6DSV16X_FIFO_SIZE(fifo_count);
 	uint32_t req_len = fifo_read_size + sizeof(struct lsm6dsv16x_fifo_data);
 
-	if (rtio_sqe_rx_buf(lsm6dsv16x->streaming_sqe, req_len, req_len, &buf, &buf_len) != 0) {
+	if (rtio_sqe_rx_buf(streaming_sqe, req_len, req_len, &buf, &buf_len) != 0) {
 		LOG_ERR("Failed to get buffer");
-		rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, -ENOMEM);
-		lsm6dsv16x->streaming_sqe = NULL;
-		if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
-			gpio_pin_interrupt_configure_dt(irq_gpio, GPIO_INT_EDGE_TO_ACTIVE);
-		}
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
 		return;
 	}
 
@@ -504,19 +701,6 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 	memcpy(buf, &hdr, sizeof(hdr));
 	read_buf = buf + sizeof(hdr);
 
-	uint8_t reg_addr = lsm6dsv16x_bus_reg(lsm6dsv16x->bus_type, LSM6DSV16X_FIFO_DATA_OUT_TAG);
-	struct rtio_regs fifo_regs;
-	struct rtio_regs_list regs_list[] = {
-		{
-			reg_addr,
-			read_buf,
-			fifo_read_size,
-		},
-	};
-
-	fifo_regs.rtio_regs_list = regs_list;
-	fifo_regs.rtio_regs_num = ARRAY_SIZE(regs_list);
-
 	/*
 	 * Prepare rtio enabled bus to read all fifo_count entries from
 	 * LSM6DSV16X_FIFO_DATA_OUT_TAG.  Then lsm6dsv16x_complete_op_cb
@@ -532,8 +716,11 @@ static void lsm6dsv16x_read_fifo_cb(struct rtio *r, const struct rtio_sqe *sqe,
 	 *     lsm6dsv16x_fifo_out_raw_get(&dev_ctx, &f_data);
 	 *   }
 	 */
-	rtio_read_regs_async(lsm6dsv16x->rtio_ctx, lsm6dsv16x->iodev, lsm6dsv16x->bus_type,
-			     &fifo_regs, lsm6dsv16x->streaming_sqe, dev, lsm6dsv16x_complete_op_cb);
+	if (lsm6dsv16x_rtio_read_regs_async(dev, LSM6DSV16X_FIFO_DATA_OUT_TAG, read_buf,
+					    fifo_read_size, streaming_sqe,
+					    lsm6dsv16x_complete_op_cb) != 0) {
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
+	}
 }
 
 /*
@@ -549,13 +736,13 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 	const struct lsm6dsv16x_config *config = dev->config;
 	struct lsm6dsv16x_data *lsm6dsv16x = dev->data;
 	struct rtio *rtio = lsm6dsv16x->rtio_ctx;
-	struct gpio_dt_spec *irq_gpio = lsm6dsv16x->drdy_gpio;
 	struct sensor_read_config *read_config;
+	struct rtio_iodev_sqe *streaming_sqe = sqe->userdata;
 
 	/* At this point, no sqe request is queued should be considered as a bug */
-	__ASSERT_NO_MSG(lsm6dsv16x->streaming_sqe != NULL);
+	__ASSERT_NO_MSG(streaming_sqe != NULL);
 
-	read_config = (struct sensor_read_config *)lsm6dsv16x->streaming_sqe->sqe.iodev->data;
+	read_config = (struct sensor_read_config *)streaming_sqe->sqe.iodev->data;
 	__ASSERT_NO_MSG(read_config != NULL);
 	__ASSERT_NO_MSG(read_config->is_streaming == true);
 
@@ -576,8 +763,7 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 
 	/* Bail/cancel attempt to read sensor on any error */
 	if (res != 0) {
-		rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, res);
-		lsm6dsv16x->streaming_sqe = NULL;
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, res, true);
 		return;
 	}
 
@@ -587,14 +773,9 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 		uint8_t *buf;
 		uint32_t buf_len;
 
-		/* Clear streaming_sqe since we're done with the call */
-		if (rtio_sqe_rx_buf(lsm6dsv16x->streaming_sqe, sizeof(struct lsm6dsv16x_rtio_data),
+		if (rtio_sqe_rx_buf(streaming_sqe, sizeof(struct lsm6dsv16x_rtio_data),
 				    sizeof(struct lsm6dsv16x_rtio_data), &buf, &buf_len) != 0) {
-			rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, -ENOMEM);
-			lsm6dsv16x->streaming_sqe = NULL;
-			if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
-				gpio_pin_interrupt_configure_dt(irq_gpio, GPIO_INT_EDGE_TO_ACTIVE);
-			}
+			lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
 			return;
 		}
 
@@ -608,12 +789,7 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 		rx_data->has_temp = 0;
 
 		/* complete request with ok */
-		rtio_iodev_sqe_ok(lsm6dsv16x->streaming_sqe, 0);
-		lsm6dsv16x->streaming_sqe = NULL;
-		if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
-			gpio_pin_interrupt_configure_dt(irq_gpio, GPIO_INT_EDGE_TO_ACTIVE);
-		}
-
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, 0, true);
 		return;
 	}
 
@@ -628,14 +804,10 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 		uint32_t buf_len;
 		uint32_t req_len = 6 + sizeof(struct lsm6dsv16x_rtio_data);
 
-		if (rtio_sqe_rx_buf(lsm6dsv16x->streaming_sqe,
+		if (rtio_sqe_rx_buf(streaming_sqe,
 				    req_len, req_len, &buf, &buf_len) != 0) {
 			LOG_ERR("Failed to get buffer");
-			rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, -ENOMEM);
-			lsm6dsv16x->streaming_sqe = NULL;
-			if (!ON_I3C_BUS(config) || (I3C_INT_PIN(config))) {
-				gpio_pin_interrupt_configure_dt(irq_gpio, GPIO_INT_EDGE_TO_ACTIVE);
-			}
+			lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
 			return;
 		}
 
@@ -655,19 +827,6 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 		memcpy(buf, &hdr, sizeof(hdr));
 		read_buf = (uint8_t *)&((struct lsm6dsv16x_rtio_data *)buf)->acc[0];
 
-		uint8_t reg_addr = lsm6dsv16x_bus_reg(lsm6dsv16x->bus_type, LSM6DSV16X_OUTX_L_A);
-		struct rtio_regs fifo_regs;
-		struct rtio_regs_list regs_list[] = {
-			{
-				reg_addr,
-				read_buf,
-				6,
-			},
-		};
-
-		fifo_regs.rtio_regs_list = regs_list;
-		fifo_regs.rtio_regs_num = ARRAY_SIZE(regs_list);
-
 		/*
 		 * Prepare rtio enabled bus to read LSM6DSV16X_OUTX_L_A register
 		 * where accelerometer data is available.
@@ -679,9 +838,13 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 		 *
 		 *   lsm6dsv16x_acceleration_raw_get(&dev_ctx, accel_raw);
 		 */
-		rtio_read_regs_async(lsm6dsv16x->rtio_ctx, lsm6dsv16x->iodev, lsm6dsv16x->bus_type,
-				     &fifo_regs, lsm6dsv16x->streaming_sqe, dev,
-				     lsm6dsv16x_complete_op_cb);
+		if (lsm6dsv16x_rtio_read_regs_async(dev, LSM6DSV16X_OUTX_L_A, read_buf, 6,
+						    streaming_sqe,
+						    lsm6dsv16x_complete_op_cb) != 0) {
+			lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
+		}
+	} else {
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, 0, true);
 	}
 }
 
@@ -702,14 +865,23 @@ void lsm6dsv16x_stream_irq_handler(const struct device *dev)
 	uint64_t cycles;
 	int rc;
 
-	if (lsm6dsv16x->streaming_sqe == NULL) {
+	if (atomic_ptr_get(&lsm6dsv16x->streaming_sqe) == NULL) {
+		return;
+	}
+
+	atomic_inc(&lsm6dsv16x->read_in_flight);
+	struct rtio_iodev_sqe *streaming_sqe =
+		(struct rtio_iodev_sqe *)atomic_ptr_set(&lsm6dsv16x->streaming_sqe, NULL);
+
+	if (streaming_sqe == NULL) {
+		lsm6dsv16x_finish_read_op(dev, NULL, 0, false);
 		return;
 	}
 
 	rc = sensor_clock_get_cycles(&cycles);
 	if (rc != 0) {
 		LOG_ERR("Failed to get sensor clock cycles");
-		rtio_iodev_sqe_err(lsm6dsv16x->streaming_sqe, rc);
+		lsm6dsv16x_finish_read_op(dev, streaming_sqe, rc, false);
 		return;
 	}
 
@@ -730,26 +902,17 @@ void lsm6dsv16x_stream_irq_handler(const struct device *dev)
 
 			struct rtio_sqe *check_fifo_status_reg = rtio_sqe_acquire(rtio);
 
+			if (check_fifo_status_reg == NULL) {
+				lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
+				return;
+			}
 			rtio_sqe_prep_callback_no_cqe(check_fifo_status_reg,
-						      lsm6dsv16x_read_fifo_cb, (void *)dev, NULL);
+						      lsm6dsv16x_read_fifo_cb, (void *)dev,
+						      streaming_sqe);
 			rtio_submit(rtio, 0);
 		} else {
 #endif
 			lsm6dsv16x->fifo_status[0] = lsm6dsv16x->fifo_status[1] = 0;
-
-			uint8_t reg_addr =
-				lsm6dsv16x_bus_reg(lsm6dsv16x->bus_type, LSM6DSV16X_FIFO_STATUS1);
-			struct rtio_regs fifo_regs;
-			struct rtio_regs_list regs_list[] = {
-				{
-					reg_addr,
-					lsm6dsv16x->fifo_status,
-					2,
-				},
-			};
-
-			fifo_regs.rtio_regs_list = regs_list;
-			fifo_regs.rtio_regs_num = ARRAY_SIZE(regs_list);
 
 			/*
 			 * Prepare rtio enabled bus to read LSM6DSV16X_FIFO_STATUS1 and
@@ -763,32 +926,22 @@ void lsm6dsv16x_stream_irq_handler(const struct device *dev)
 			 *
 			 *   lsm6dsv16x_fifo_status_get(&dev_ctx, &fifo_status);
 			 */
-			rtio_read_regs_async(lsm6dsv16x->rtio_ctx, lsm6dsv16x->iodev,
-					     lsm6dsv16x->bus_type, &fifo_regs,
-					     lsm6dsv16x->streaming_sqe, dev,
-					     lsm6dsv16x_read_fifo_cb);
+			if (lsm6dsv16x_rtio_read_regs_async(dev, LSM6DSV16X_FIFO_STATUS1,
+							    lsm6dsv16x->fifo_status, 2,
+							    streaming_sqe,
+							    lsm6dsv16x_read_fifo_cb) != 0) {
+				lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
+			}
 
 #if LSM6DSVXXX_ANY_INST_ON_BUS_STATUS_OKAY(i3c)
 		}
 #endif
+		return;
 	}
 
 	/* handle drdy trigger */
 	if (lsm6dsv16x->trig_cfg.int_drdy) {
 		lsm6dsv16x->status = 0;
-
-		uint8_t reg_addr = lsm6dsv16x_bus_reg(lsm6dsv16x->bus_type, LSM6DSV16X_STATUS_REG);
-		struct rtio_regs fifo_regs;
-		struct rtio_regs_list regs_list[] = {
-			{
-				reg_addr,
-				&lsm6dsv16x->status,
-				1,
-			},
-		};
-
-		fifo_regs.rtio_regs_list = regs_list;
-		fifo_regs.rtio_regs_num = ARRAY_SIZE(regs_list);
 
 		/*
 		 * Prepare rtio enabled bus to read LSM6DSV16X_STATUS_REG register
@@ -801,8 +954,13 @@ void lsm6dsv16x_stream_irq_handler(const struct device *dev)
 		 *
 		 *   lsm6dsv16x_flag_data_ready_get(&dev_ctx, &drdy);
 		 */
-		rtio_read_regs_async(lsm6dsv16x->rtio_ctx, lsm6dsv16x->iodev, lsm6dsv16x->bus_type,
-				     &fifo_regs, lsm6dsv16x->streaming_sqe, dev,
-				     lsm6dsv16x_read_status_cb);
+		if (lsm6dsv16x_rtio_read_regs_async(dev, LSM6DSV16X_STATUS_REG,
+						    &lsm6dsv16x->status, 1, streaming_sqe,
+						    lsm6dsv16x_read_status_cb) != 0) {
+			lsm6dsv16x_finish_read_op(dev, streaming_sqe, -ENOMEM, true);
+		}
+		return;
 	}
+
+	lsm6dsv16x_finish_read_op(dev, streaming_sqe, 0, false);
 }

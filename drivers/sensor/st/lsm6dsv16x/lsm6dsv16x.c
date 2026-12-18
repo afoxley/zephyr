@@ -1544,6 +1544,9 @@ static int lsm6dsv16x_init(const struct device *dev)
 
 	LOG_INF("Initialize device %s", dev->name);
 	data->dev = dev;
+#ifdef CONFIG_LSM6DSV16X_STREAM
+	lsm6dsv16x_stream_init(dev);
+#endif
 
 	if (lsm6dsv16x_init_chip(dev) < 0) {
 		LOG_DBG("failed to initialize chip");
